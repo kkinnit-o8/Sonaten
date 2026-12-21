@@ -73,7 +73,14 @@ function equal(a, b) {
   return x.length === y.length && x.every((byte, i) => byte === y[i]);
 }
 
+let opened = 0; // when a page was last opened
+/** A page has to load completely from one copy, and only hears about a new one after that. */
+async function pagesLoaded() {
+  while (Date.now() - opened < 2500) await new Promise((done) => { setTimeout(done, 100); });
+}
+
 async function refresh() {
+  await pagesLoaded();
   const files = await download();
   const copy = await newestCopy();
   const changed = [];
@@ -84,6 +91,7 @@ async function refresh() {
   if (!changed.length) return;
   // A new worker may know about files that this one does not, so it takes over.
   if (changed.includes(SELF)) { await self.registration.update(); return; }
+  await pagesLoaded(); // another one may have been opened during the download
   await saveCopy(files);
   for (const page of await self.clients.matchAll({ type: 'window' })) page.postMessage('updated');
 }
@@ -136,9 +144,9 @@ self.addEventListener('fetch', (event) => {
   const url = request.url.split(/[?#]/)[0].replace(/index\.html$/, '');
   if (request.method !== 'GET' || !urls.includes(url)) return;
   event.respondWith(newestCopy().then((copy) => copy?.match(url)).then((saved) => saved ?? fetch(request)));
-  // Started from here and not by the app, so that even a broken version gets
-  // replaced. The wait lets the page finish loading from the current copy first.
+  // Started from here and not by the app, so that even a broken version gets replaced.
   if (request.mode === 'navigate') {
-    event.waitUntil(new Promise((done) => { setTimeout(done, 2500); }).then(refreshOnce));
+    opened = Date.now();
+    event.waitUntil(refreshOnce());
   }
 });
