@@ -1,4 +1,5 @@
-// A small ZIP reader and writer for uncompressed archives. Files stay Blobs, so
+// A small ZIP reader and writer. It writes uncompressed archives, and also reads
+// ones that were unpacked and compressed again. Files stay Blobs, so
 // a backup with gigabytes of video never has to fit in memory. Large archives
 // use ZIP64.
 
@@ -99,9 +100,11 @@ export async function writeZip(files, onProgress) {
   return new Blob([...body, ...directory, ...tail], { type: 'application/zip' });
 }
 
+const inflate = (blob) => new Response(blob.stream().pipeThrough(new DecompressionStream('deflate-raw'))).blob();
+
 const viewOf = async (blob, start, end) => new DataView(await blob.slice(start, end).arrayBuffer());
 
-/** Returns a Map of file name -> Blob (slices of the archive, nothing is copied). */
+/** Returns a Map of file name -> { size, open }, where open() gives the contents as a Blob. */
 export async function readZip(zip) {
   const bad = (why) => new Error(`This is not a usable zip file (${why}).`);
   const tailStart = Math.max(0, zip.size - 65557);
@@ -129,7 +132,8 @@ export async function readZip(zip) {
   for (let i = 0; i < count; i++) {
     if (at + 46 > dir.byteLength || dir.getUint32(at, true) !== 0x02014b50) throw bad('damaged file list');
     const method = dir.getUint16(at + 10, true);
-    let size = dir.getUint32(at + 20, true);
+    let packed = dir.getUint32(at + 20, true);
+    let size = dir.getUint32(at + 24, true);
     const nameLength = dir.getUint16(at + 28, true);
     const extraLength = dir.getUint16(at + 30, true);
     const commentLength = dir.getUint16(at + 32, true);
@@ -146,21 +150,23 @@ export async function readZip(zip) {
       if (id === 1) {
         let field = x + 4;
         const next = () => { const v = Number(dir.getBigUint64(field, true)); field += 8; return v; };
-        if (dir.getUint32(at + 24, true) === MAX32) next();
         if (size === MAX32) size = next();
+        if (packed === MAX32) packed = next();
         if (offset === MAX32) offset = next();
       }
       x += 4 + length;
     }
     at = extraAt + extraLength + commentLength;
     if (name.endsWith('/')) continue;
-    if (method !== 0) throw bad('it has been compressed again; use the original file');
+    if (method !== 0 && method !== 8) throw bad('it uses an unknown compression');
 
     const local = await viewOf(zip, offset, offset + 30);
     if (local.byteLength < 30 || local.getUint32(0, true) !== 0x04034b50) throw bad('damaged entry');
     const start = offset + 30 + local.getUint16(26, true) + local.getUint16(28, true);
-    if (start + size > zip.size) throw bad('it is incomplete');
-    files.set(name, zip.slice(start, start + size));
+    if (start + packed > zip.size) throw bad('it is incomplete');
+    const data = zip.slice(start, start + packed);
+    // Accented letters may come back as letter + accent after a trip through macOS.
+    files.set(name.normalize('NFC'), { size, open: async () => (method === 0 ? data : inflate(data)) });
   }
   return files;
 }

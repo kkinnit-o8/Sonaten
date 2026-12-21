@@ -9,7 +9,8 @@ offline.
 - For each part you log the tempo you can play it at and see how it develops.
 - For each part you can record or add videos.
 - The progress bar shows the whole piece: how close every bar is to your target
-  tempo, 160 quarter notes per minute unless you change it in Settings.
+  tempo, 160 quarter notes per minute unless you change it in Settings. A part
+  can also have a target of its own.
 
 ## Put it online
 
@@ -25,7 +26,8 @@ tells you when a new version is ready.
 
 - **iPhone or iPad:** open the address in Safari, tap Share, then Add to Home
   Screen. Do this before you add anything: the installed app does not share its
-  data with Safari.
+  data with Safari, and Safari deletes what a page has saved after a week
+  without a visit.
 - **Android:** open the address in Chrome and tap Install.
 
 ## Where your data is
@@ -41,7 +43,7 @@ videos in it, and it can be restored on any device.
 
 ## How progress is counted
 
-A part's progress is its best logged tempo divided by the target, up to 100%.
+A part's progress is its best logged tempo divided by its target, up to 100%.
 The whole piece is the average over all 200 bars, so long parts count for more.
 Bars that are not in any part count as 0%.
 
@@ -56,11 +58,13 @@ Plain HTML, CSS and JavaScript modules, without a build step.
 npm start          # serves the app at http://localhost:8080
 npm test           # logic, zip files and the offline file list
 npm run test:e2e   # the whole app in Chromium; needs Playwright and ffmpeg
+BROWSER=webkit npm run test:e2e   # the same in Safari's engine
 ```
 
 | File | What it does |
 | --- | --- |
-| `js/app.js` | Pages, dialogs and everything you can tap |
+| `js/app.js` | Pages and everything you can tap |
+| `js/overlay.js` | The dialog and the short messages at the bottom |
 | `js/model.js` | Progress, dates and other pure logic |
 | `js/score.js` | Sections, starting parts and default target |
 | `js/db.js` | Storage in IndexedDB |

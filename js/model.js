@@ -43,6 +43,9 @@ export function bestTempos(logs, upToDay = '9999-12-31') {
 
 export const progress = (bpm, target) => (bpm ? Math.min(1, bpm / target) : 0);
 
+/** The tempo a part should reach: its own target if it has one, else the common one. */
+export const targetOf = (part, common) => part.target ?? common;
+
 /**
  * How far along each of the 200 bars is, and which part that comes from.
  * Where parts overlap, the part played closest to tempo counts.
@@ -50,7 +53,7 @@ export const progress = (bpm, target) => (bpm ? Math.min(1, bpm / target) : 0);
 export function barProgress(parts, best, target) {
   const bars = Array.from({ length: BARS }, () => ({ value: 0, part: null }));
   for (const part of parts) {
-    const value = progress(best.get(part.id), target);
+    const value = progress(best.get(part.id), targetOf(part, target));
     for (let b = part.start; b <= part.end; b++) {
       const bar = bars[b - 1];
       if (!bar.part || value > bar.value) { bar.value = value; bar.part = part.id; }
@@ -100,12 +103,13 @@ export function gaps(parts) {
 export const byPosition = (a, b) => a.start - b.start || a.end - b.end || (a.id < b.id ? -1 : 1);
 
 /** Returns what is wrong with a part, or null if it is fine. */
-export function partProblem({ name, start, end }) {
+export function partProblem({ name, start, end, target = null }) {
   if (typeof name !== 'string' || !name.trim()) return 'Give the part a name.';
   if (name.length > 60) return 'Keep the name under 60 characters.';
   const inPiece = (n) => Number.isInteger(n) && n >= 1 && n <= BARS;
   if (!inPiece(start) || !inPiece(end)) return `Bars go from 1 to ${BARS}.`;
   if (start > end) return 'The last bar comes before the first bar.';
+  if (target !== null && !validBpm(target)) return `The target must be a whole number from ${MIN_BPM} to ${MAX_BPM}.`;
   return null;
 }
 
@@ -118,6 +122,10 @@ export function dailyBest(logs) {
 
 export const newestFirst = (a, b) =>
   (a.date === b.date ? (b.createdAt ?? 0) - (a.createdAt ?? 0) : a.date < b.date ? 1 : -1);
+
+/** The most recent tempo of a part on or before a day, or null. */
+export const tempoOn = (logs, partId, day) =>
+  logs.filter((log) => log.partId === partId && log.date <= day).sort(newestFirst)[0]?.bpm ?? null;
 
 export function formatDay(day, today = dayOf()) {
   const sameYear = day.slice(0, 4) === today.slice(0, 4);

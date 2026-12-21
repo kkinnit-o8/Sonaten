@@ -2,7 +2,7 @@
 // store, so lists never have to load them.
 //
 //   settings  { key, value }
-//   parts     { id, name, start, end, updatedAt }
+//   parts     { id, name, start, end, target?, updatedAt }
 //   logs      { id, partId, bpm, date, createdAt }
 //   videos    { id, partId, bpm, date, createdAt, updatedAt, name, type, size, duration, thumb }
 //   files     { id, n, blob }      piece n of the video with this id
@@ -95,6 +95,7 @@ export async function videoFile({ id, size, type }) {
  * record in `videos` is written last, so a half-copied video never shows up.
  */
 export const addVideo = (video, file, onProgress) => whileSaving(async () => {
+  let gone = false;
   try {
     for (let n = 0; n * PIECE < file.size; n++) {
       const bytes = await file.slice(n * PIECE, (n + 1) * PIECE).arrayBuffer();
@@ -105,42 +106,52 @@ export const addVideo = (video, file, onProgress) => whileSaving(async () => {
     if (!stored?.size || !(await stored.slice(-1024).arrayBuffer()).byteLength) {
       throw new Error('The video could not be read back after saving.');
     }
-    await put('videos', video);
+    await transact(['parts', 'videos'], 'readwrite', (tx) => {
+      tx.objectStore('parts').get(video.partId).onsuccess = ({ target }) => {
+        if (target.result) tx.objectStore('videos').put(video);
+        else { gone = true; tx.abort(); }
+      };
+    });
   } catch (error) {
     await removeVideo(video.id).catch(() => {});
-    throw error;
+    throw gone ? new Error('Its part was deleted in the meantime.') : error;
   }
 });
 
+/** Runs forEach on the records of a store that pass the test, inside a transaction. */
+const each = (tx, store, test, forEach) => {
+  tx.objectStore(store).getAll().onsuccess = ({ target }) => target.result.filter(test).forEach(forEach);
+};
+
+const dropVideo = (tx, id) => {
+  tx.objectStore('videos').delete(id);
+  tx.objectStore('files').delete(pieces(id));
+};
+
 export const removeVideo = (id) =>
-  transact(['videos', 'files'], 'readwrite', (tx) => {
-    tx.objectStore('videos').delete(id);
-    tx.objectStore('files').delete(pieces(id));
+  transact(['videos', 'files'], 'readwrite', (tx) => { dropVideo(tx, id); });
+
+export const removePart = (id) =>
+  transact(['parts', 'logs', 'videos', 'files'], 'readwrite', (tx) => {
+    tx.objectStore('parts').delete(id);
+    each(tx, 'logs', (log) => log.partId === id, (log) => tx.objectStore('logs').delete(log.id));
+    each(tx, 'videos', (video) => video.partId === id, (video) => dropVideo(tx, video.id));
   });
 
 const whileSaving = (work) =>
   (navigator.locks ? navigator.locks.request('sonaten-saving', { mode: 'shared' }, work) : work());
 
-/** Frees the space of videos whose saving was cut off, unless one is being saved right now. */
+/**
+ * Frees the space of videos whose saving was cut off, unless one is being saved
+ * right now. Only pieces without a video record go: a saved video is never
+ * deleted unless the user asks for it.
+ */
 export async function removeLeftovers() {
   await navigator.locks?.request('sonaten-saving', { ifAvailable: true }, async (lock) => {
     if (!lock) return;
-    const known = new Set((await all('videos')).map((video) => video.id));
+    const saved = new Set((await all('videos')).map((video) => video.id));
     const keys = await transact('files', 'readonly', (tx) => tx.objectStore('files').getAllKeys());
-    for (const id of new Set(keys.map(([videoId]) => videoId))) if (!known.has(id)) await removeVideo(id);
-  });
-}
-
-export async function removePart(id) {
-  const { logs, videos } = await load();
-  await transact(['parts', 'logs', 'videos', 'files'], 'readwrite', (tx) => {
-    tx.objectStore('parts').delete(id);
-    for (const log of logs) if (log.partId === id) tx.objectStore('logs').delete(log.id);
-    for (const video of videos) {
-      if (video.partId !== id) continue;
-      tx.objectStore('videos').delete(video.id);
-      tx.objectStore('files').delete(pieces(video.id));
-    }
+    for (const id of new Set(keys.map(([videoId]) => videoId))) if (!saved.has(id)) await removeVideo(id);
   });
 }
 

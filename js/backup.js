@@ -44,37 +44,42 @@ export async function createBackup({ withVideos, limit = Infinity, onProgress })
     const json = new Blob([JSON.stringify(data, null, 1)], { type: 'application/json' });
     const blob = await writeZip([{ name: DATA, blob: json }, ...group.files], (p) => onProgress?.((done + p * group.size) / total));
     done += group.size;
-    files.push({ blob, name: `sonaten-backup-${dayOf()}${groups.length > 1 ? `-${i + 1}-of-${groups.length}` : ''}.zip` });
+    files.push({ blob, name: `sonaten-backup-${dayOf()}${withVideos ? '' : '-without-videos'}${groups.length > 1 ? `-${i + 1}-of-${groups.length}` : ''}.zip` });
   }
   return { files, skipped };
 }
 
-const isId = (value) => typeof value === 'string' && value.length > 0 && value.length <= 100;
+const isId = (value) => typeof value === 'string' && /^[\w-]{1,100}$/.test(value);
 const time = (value) => (Number.isFinite(value) ? value : 0);
 
 /** Checks a backup and returns only well-formed records, ready to restore. */
 export async function readBackup(file) {
   const entries = await readZip(file);
-  const json = entries.get(DATA);
-  if (!json) throw new Error('This zip file is not a Sonaten backup.');
+  // After unpacking and compressing again, everything may sit inside a folder.
+  const dataPath = [...entries.keys()].filter((name) => name === DATA || name.endsWith(`/${DATA}`))
+    .sort((a, b) => a.length - b.length)[0];
+  const folder = dataPath?.slice(0, -DATA.length);
+  const videoEntry = (path) => typeof path === 'string' && entries.get((folder + path).normalize('NFC'));
+  if (!dataPath) throw new Error('This zip file is not a Sonaten backup.');
   let data;
-  try { data = JSON.parse(await json.text()); } catch { throw new Error('The backup is damaged.'); }
+  try { data = JSON.parse(await (await entries.get(dataPath).open()).text()); } catch { throw new Error('The backup is damaged.'); }
   if (data?.format !== FORMAT || !Array.isArray(data.parts)) throw new Error('This zip file is not a Sonaten backup.');
   if (data.version !== 1) throw new Error('This backup was made by a newer version of the app. Reload the app and try again.');
 
   const list = (value) => (Array.isArray(value) ? value.filter((x) => x && typeof x === 'object') : []);
   const parts = list(data.parts)
-    .filter((p) => isId(p.id) && !partProblem(p))
-    .map(({ id, name, start, end, updatedAt }) => ({ id, name: name.trim(), start, end, updatedAt: time(updatedAt) }));
+    .filter((p) => isId(p.id) && !partProblem({ ...p, target: null }))
+    .map(({ id, name, start, end, target, updatedAt }) =>
+      ({ id, name: name.trim(), start, end, target: validBpm(target), updatedAt: time(updatedAt) }));
   const known = new Set(parts.map((p) => p.id));
   const usable = (x) => isId(x.id) && known.has(x.partId) && isDay(x.date);
   const logs = list(data.logs)
     .filter((l) => usable(l) && validBpm(l.bpm))
     .map(({ id, partId, bpm, date, createdAt }) => ({ id, partId, bpm: validBpm(bpm), date, createdAt: time(createdAt) }));
   const videos = list(data.videos)
-    .filter((v) => usable(v) && entries.has(v.path))
+    .filter((v) => usable(v) && videoEntry(v.path))
     .map((v) => ({
-      file: entries.get(v.path),
+      file: videoEntry(v.path),
       record: {
         id: v.id,
         partId: v.partId,
@@ -84,7 +89,7 @@ export async function readBackup(file) {
         updatedAt: time(v.updatedAt),
         name: typeof v.name === 'string' ? v.name : '',
         type: typeof v.type === 'string' ? v.type : '',
-        size: entries.get(v.path).size,
+        size: videoEntry(v.path).size,
         duration: Number.isFinite(v.duration) ? v.duration : null,
         thumb: /^data:image\/(jpeg|png);base64,/.test(v.thumb) ? v.thumb : null,
       },
@@ -108,12 +113,15 @@ export async function restoreBackup(backup, onProgress) {
   const logs = backup.logs.filter(newer(here.logs));
   await db.restoreRecords({ parts, logs, target: backup.target ?? here.settings.target }, fresh && parts.length > 0);
 
-  const have = new Set(here.videos.map((v) => v.id));
+  // A video that is already here keeps its file and takes over newer details.
+  const have = new Map(here.videos.map((v) => [v.id, v]));
+  const changed = backup.videos.map((v) => v.record).filter((r) => have.has(r.id) && newer(here.videos)(r));
+  await db.put('videos', ...changed.map(({ id, partId, bpm, date, updatedAt }) => ({ ...have.get(id), partId, bpm, date, updatedAt })));
   const videos = backup.videos.filter((v) => !have.has(v.record.id));
   let done = 0;
   for (const { record, file } of videos) {
     try {
-      await db.addVideo(record, file, (part) => onProgress?.((done + part) / videos.length));
+      await db.addVideo(record, await file.open(), (part) => onProgress?.((done + part) / videos.length));
     } catch (error) {
       throw new Error(`Restored your tempos and ${done} of ${videos.length} videos, then stopped: ${
         error?.name === 'QuotaExceededError' ? 'this device is out of storage.' : 'a video could not be saved.'}`);

@@ -51,13 +51,16 @@ export function drawTempoChart(box, points, target) {
   for (let t = low; t <= high; t += every) if (Math.abs(y(t) - y(target)) > 12) ticks.push(t);
   const spots = points.map((p) => ({ ...p, x: x(p.date), y: y(p.bpm) }));
   const sparse = spots.length <= 24;
+  // The number sits on the axis, clear of the line. The word is left out if the first points are in its way.
+  const roomForWord = spots.every((s) => s.x > pad.left + 60 || s.y > y(target) + 8 || s.y < y(target) - 26);
 
   box.innerHTML = html`<svg width="${width}" height="${height}" role="img"
       aria-label="Tempo from ${points[0].bpm} bpm on ${formatDay(points[0].date)} to ${points.at(-1).bpm} bpm on ${formatDay(points.at(-1).date)}. Every entry is listed below.">
     ${ticks.map((t) => html`<line class="grid" x1="${pad.left}" x2="${width - pad.right}" y1="${y(t)}" y2="${y(t)}"/>
       <text x="${pad.left - 8}" y="${y(t) + 4}" text-anchor="end">${t}</text>`)}
     <line class="target" x1="${pad.left}" x2="${width - pad.right}" y1="${y(target)}" y2="${y(target)}"/>
-    <text class="target-label" x="${width - pad.right}" y="${y(target) - 7}" text-anchor="end">Target ${target}</text>
+    <text class="target-label" x="${pad.left - 8}" y="${y(target) + 4}" text-anchor="end">${target}</text>
+    ${roomForWord && html`<text class="target-label" x="${pad.left}" y="${y(target) - 7}">Target</text>`}
     <polyline class="line" points="${spots.map((s) => `${s.x},${s.y}`).join(' ')}"/>
     ${sparse && spots.map((s) => html`<circle class="dot" cx="${s.x}" cy="${s.y}" r="4.5"/>`)}
     <circle class="dot picked" r="6" visibility="hidden"/>
@@ -81,5 +84,6 @@ export function drawTempoChart(box, points, target) {
   const hide = () => { tip.hidden = true; picked.setAttribute('visibility', 'hidden'); };
   box.onpointerdown = show;
   box.onpointermove = show;
-  box.onpointerleave = hide;
+  // A finger covers the value while it is down, so on touch screens it stays after lifting.
+  box.onpointerleave = (event) => { if (event.pointerType === 'mouse') hide(); };
 }

@@ -22,16 +22,28 @@
   --unlit: #4a4543;
   --felt: #b3142f;
   --felt-deep: #7d0c1f;
-  --ground: light-dark(#ffffff, #1a1818);
-  --raised: light-dark(#ffffff, #242121);
-  --ink: light-dark(#141212, #f8f5ec);
-  --soft: light-dark(#625b58, #b5aeaa);
-  --rule: light-dark(#dcd7d3, #3b3635);
-  --press: light-dark(#f3f0ed, #2c2827);
-  --red-ink: light-dark(#b3142f, #ff8090);
+  --ground: #ffffff;
+  --raised: #ffffff;
+  --ink: #141212;
+  --soft: #625b58;
+  --rule: #dcd7d3;
+  --press: #f3f0ed;
+  --red-ink: #b3142f;
   --display: "Bodoni Moda", "Bodoni 72", Didot, "Times New Roman", serif;
   --text: "Schibsted Grotesk", system-ui, -apple-system, "Segoe UI", sans-serif;
   --gutter: max(16px, 4vw);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ground: #1a1818;
+    --raised: #242121;
+    --ink: #f8f5ec;
+    --soft: #b5aeaa;
+    --rule: #3b3635;
+    --press: #2c2827;
+    --red-ink: #ff8090;
+  }
 }
 
 * { box-sizing: border-box; min-width: 0; }
@@ -47,6 +59,8 @@ body {
   font: 16px/1.5 var(--text);
   overflow-x: clip;
 }
+/* Keeps the white clock and battery of an installed iPhone app readable while scrolling. */
+body::before { content: ""; position: fixed; z-index: 1; inset: 0 0 auto; height: env(safe-area-inset-top, 0px); background: var(--lacquer); }
 .wrap {
   max-width: 1120px;
   margin-inline: auto;
@@ -60,6 +74,7 @@ h1, h2, h3, p, ul { margin: 0; }
 ul { padding: 0; list-style: none; }
 h1 { font: italic 700 clamp(30px, 6vw, 44px)/1.05 var(--display); text-wrap: balance; }
 h1, .lid h1:focus-visible { outline: none; }
+h1, dialog h2, .name, #toast span, .button { overflow-wrap: anywhere; }
 h1 span { display: block; margin-top: 8px; font: 400 16px/1.4 var(--text); color: var(--smoke); }
 h2 { font-size: 20px; line-height: 1.25; font-weight: 700; }
 h3 { font-size: 16px; font-weight: 700; margin-top: 12px; }
@@ -181,7 +196,7 @@ main > .hint, main > .notice { margin-bottom: 24px; }
 .chart text { fill: var(--soft); font-size: 13px; font-variant-numeric: tabular-nums; }
 .chart .grid { stroke: var(--rule); }
 .chart .target { stroke: var(--red-ink); stroke-width: 1.5; }
-.chart .target-label { fill: var(--red-ink); font-weight: 650; }
+.chart .target-label { fill: var(--red-ink); font-weight: 700; }
 .chart .line { fill: none; stroke: var(--ink); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
 .chart .dot { fill: var(--ink); stroke: var(--ground); stroke-width: 2; }
 .tip { position: absolute; padding: 4px 10px; border-radius: 4px; background: var(--ink); color: var(--ground); font-size: 14px; white-space: nowrap; pointer-events: none; }
@@ -210,9 +225,13 @@ main > .hint, main > .notice { margin-bottom: 24px; }
 /* ---------- Dialog and messages ---------- */
 
 dialog {
-  width: min(640px, 100vw - 24px); max-width: none; max-height: calc(100dvh - 24px); overflow: auto;
+  width: min(640px, 100vw - 24px); max-width: none; overflow: auto;
   padding: 0 20px 20px; border: 0; border-top: 7px solid var(--felt); border-radius: 8px;
   background: var(--raised); color: var(--ink);
+}
+dialog:modal {
+  inset-block: env(safe-area-inset-top, 0px) env(safe-area-inset-bottom, 0px);
+  max-height: calc(100dvh - 24px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
 }
 dialog::backdrop { background: rgb(0 0 0 / 0.65); }
 dialog header { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px 0; margin-right: -10px; }

@@ -19,8 +19,23 @@
 </head>
 <body>
 <div id="app"><noscript><p class="fatal">Sonaten needs JavaScript to run.</p></noscript></div>
-<dialog id="dialog"></dialog>
+<!-- File pickers live outside #app: a redraw must never remove one while the camera is open. -->
+<input class="visually-hidden" id="record" type="file" accept="video/*" capture="environment" tabindex="-1" aria-hidden="true">
+<input class="visually-hidden" id="choose" type="file" accept="video/*" multiple tabindex="-1" aria-hidden="true">
+<input class="visually-hidden" id="restore" type="file" accept=".zip,application/zip" multiple tabindex="-1" aria-hidden="true">
+<dialog id="dialog" aria-labelledby="dialog-title"></dialog>
 <div id="toast" role="status" hidden></div>
+<script>
+// If the app cannot start, say so. The service worker replaces a broken version by itself.
+function notStarted() {
+  if (window.sonatenStarted) return;
+  document.getElementById('app').innerHTML = '<main class="fatal"><h1>Sonaten did not start</h1>'
+    + '<p>Your tempos and videos are safe. Wait ten seconds while connected to the internet, then try again.</p>'
+    + '<button class="button primary" type="button" onclick="location.reload()">Try again</button></main>';
+}
+addEventListener('error', notStarted);
+setTimeout(notStarted, 15000);
+</script>
 <script type="module" src="js/app.js"></script>
 </body>
 </html>

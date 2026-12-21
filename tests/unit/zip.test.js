@@ -11,12 +11,12 @@ const sample = () => writeZip([
 test('files come back unchanged', async () => {
   const seen = [];
   const files = await readZip(await writeZip([{ name: 'a', blob: new Blob(['hello']) }], (p) => seen.push(p)));
-  assert.equal(await files.get('a').text(), 'hello');
+  assert.equal(await (await files.get('a').open()).text(), 'hello');
   assert.equal(seen.at(-1), 1);
 
   const more = await readZip(await sample());
   assert.deepEqual([...more.keys()], ['sonaten.json', 'videos/Bars 1-14/Første tema.mov', 'empty.bin']);
-  const bytes = new Uint8Array(await more.get('videos/Bars 1-14/Første tema.mov').arrayBuffer());
+  const bytes = new Uint8Array(await (await more.get('videos/Bars 1-14/Første tema.mov').open()).arrayBuffer());
   assert.equal(bytes.length, 5_000_000);
   assert.ok(bytes.every((b) => b === 7));
   assert.equal(more.get('empty.bin').size, 0);

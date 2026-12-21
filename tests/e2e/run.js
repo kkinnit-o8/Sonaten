@@ -9,7 +9,8 @@ import { extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 
-const { chromium } = createRequire(import.meta.url)('playwright');
+const playwright = createRequire(import.meta.url)('playwright');
+const engine = process.env.BROWSER ?? 'chromium'; // or webkit, the engine of Safari
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const temp = mkdtempSync(join(tmpdir(), 'sonaten-'));
 const clip = join(temp, 'practice.webm');
@@ -28,6 +29,7 @@ async function serve() {
     const file = normalize(path.slice(9)) === '.' ? 'index.html' : normalize(path.slice(9));
     try {
       const body = site.changed[file] ?? readFileSync(join(root, file));
+      if (site.cut === file) { res.writeHead(200, { 'content-length': body.length + 9 }).write(body.slice(0, 50)); return setTimeout(() => req.socket.destroy(), 50); }
       res.writeHead(200, { 'content-type': TYPES[extname(file)] ?? 'application/octet-stream', 'cache-control': 'max-age=600', etag: `"${body.length}-${file in site.changed}"` }).end(body);
     } catch { res.writeHead(404).end(); }
     return undefined;
@@ -38,14 +40,18 @@ async function serve() {
   return site;
 }
 
-const browser = await chromium.launch();
+const browser = await playwright[engine].launch();
+/** WebKit treats a new context as a private window, where videos can't be stored, so give it a profile. */
+const newContext = (options) => (engine === 'webkit'
+  ? playwright.webkit.launchPersistentContext(mkdtempSync(join(temp, 'profile-')), options)
+  : browser.newContext(options));
 const problems = [];
 
 async function start(options = {}) {
   const site = await serve();
-  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, ...options });
+  const context = await newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, ...options });
   const page = await context.newPage();
-  page.on('pageerror', (e) => problems.push(String(e)));
+  page.on('pageerror', (e) => { if (!problems.expected) problems.push(String(e)); });
   page.setDefaultTimeout(8000);
   await page.goto(site.url);
   await page.waitForSelector('.parts');
@@ -59,8 +65,23 @@ async function openPart(page, name, n = 0) {
   await page.waitForSelector('#bpm');
 }
 const home = (page) => page.getByRole('link', { name: 'All parts' }).click();
+async function pick(page, files, button = '#add-video') {
+  const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.click(button)]);
+  await chooser.setFiles(files);
+}
+/** Dispatches what the browser does when the user comes back from another app. */
+const comeBack = (page) => page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+/** Makes saving slow enough to do something else in the meantime. */
+const slowSaving = (page) => page.evaluate(() => {
+  const read = Blob.prototype.arrayBuffer;
+  Blob.prototype.arrayBuffer = async function () {
+    if (this.size > 5000) await new Promise((done) => { window.finishSaving = done; });
+    return read.call(this);
+  };
+});
 async function log(page, bpm) {
   await page.fill('#bpm', String(bpm));
+  await page.waitForTimeout(550); // taps closer together count as one
   await page.click('#log');
 }
 
@@ -74,6 +95,7 @@ const tests = {
     await page.click('[data-step="-5"]');
     await page.click('[data-step="1"]');
     assert.equal(await page.inputValue('#bpm'), '156');
+    await page.waitForTimeout(550);
     await page.click('#log');
     await toast(page, '156 bpm logged');
     assert.equal(await page.locator('.history li').count(), 2);
@@ -82,8 +104,10 @@ const tests = {
     await page.fill('#log-date', '2026-01-02');
     await log(page, 100);
     await page.waitForSelector('#chart svg');
-    await page.click('.history li:last-child button');
+    await page.waitForTimeout(550);
+    await page.dblclick('.history li:last-child button');
     await toast(page, '100 bpm deleted');
+    assert.equal(await page.locator('.history li').count(), 1, 'a double tap deletes one');
     await log(page, 999);
     assert.equal(await page.locator('.history li').count(), 1, 'an impossible tempo is not saved');
     await page.reload();
@@ -99,7 +123,7 @@ const tests = {
     await openPart(page, 'Codetta');
     await log(page, 90);
     await toast(page, '90 bpm logged');
-    await page.setInputFiles('#choose', [clip, clip]);
+    await pick(page, [clip, clip]);
     await toast(page, '2 videos saved.');
     assert.equal(await page.locator('.videos img').count(), 2, 'both have a preview');
     await page.reload();
@@ -108,17 +132,17 @@ const tests = {
     await page.fill('#video-bpm', '95');
     await page.locator('#video-bpm').blur();
     await page.locator('.videos', { hasText: '95 bpm' }).waitFor();
-    const [download] = await Promise.all([page.waitForEvent('download'), page.click('[data-do="save-video"]')]);
+    const [download] = await Promise.all([page.waitForEvent('download'), page.click('#save-video')]);
     assert.match(download.suggestedFilename(), /^Codetta \d{4}-\d\d-\d\d 95bpm\.webm$/);
     assert.deepEqual(readFileSync(await download.path()), readFileSync(clip), 'the exported file is identical');
-    await page.click('[data-do="delete-video"]');
+    await page.click('#delete-video');
     await page.getByRole('heading', { name: 'Delete this video?' }).waitFor();
     await page.waitForTimeout(100);
-    await page.click('[data-do="confirm"]');
+    await page.click('#confirm');
     await toast(page, 'Video deleted.');
     assert.equal(await page.locator('.videos li').count(), 1);
     writeFileSync(join(temp, 'notes.txt'), 'x');
-    await page.setInputFiles('#choose', join(temp, 'notes.txt'));
+    await pick(page, join(temp, 'notes.txt'));
     await toast(page, 'notes.txt is not a video.');
     await stop();
   },
@@ -146,9 +170,9 @@ const tests = {
     await log(page, 80);
     await toast(page, '80 bpm logged');
     await page.click('[data-do="edit-part"]');
-    await page.click('[data-do="delete-part"]');
+    await page.click('#delete-part');
     await page.getByText('This also deletes its 1 logged tempo').waitFor();
-    await page.click('[data-do="confirm"]');
+    await page.click('#confirm');
     await toast(page, 'deleted.');
     await page.waitForSelector('.parts');
     assert.equal(await page.locator('.name', { hasText: 'Trills' }).count(), 0);
@@ -160,7 +184,7 @@ const tests = {
     await openPart(one.page, 'Transition');
     await log(one.page, 120);
     await toast(one.page, '120 bpm logged');
-    await one.page.setInputFiles('#choose', [clip, clip]);
+    await pick(one.page, [clip, clip]);
     await toast(one.page, '2 videos saved.');
     await one.page.click('[data-do="edit-part"]');
     await one.page.fill('#part-name', 'Bridge');
@@ -186,21 +210,23 @@ const tests = {
 
     const two = await start();
     const restore = async (path, text) => {
-      await two.page.setInputFiles('#restore', path);
-      await two.page.click('[data-do="confirm"]');
+      await pick(two.page, path, '#choose-backup');
+      await two.page.click('#confirm');
       await toast(two.page, text);
     };
     await two.page.goto(`${two.site.url}#/settings`);
-    await two.page.setInputFiles('#restore', clip);
+    await pick(two.page, clip, '#choose-backup');
     await toast(two.page, 'not a usable zip');
     await two.page.click('#toast button');
-    await restore([light, full], 'Added 1 tempo and 2 videos.');
+    execFileSync('sh', ['-c', 'mkdir -p again/folder && cd again/folder && unzip -q ../../full.zip && cd .. && zip -qr ../repacked.zip folder'], { cwd: temp });
+    await restore([light, join(temp, 'repacked.zip')], 'Added 1 tempo and 2 videos.');
     assert.equal(await two.page.inputValue('#target'), '120');
     await two.page.goto(`${two.site.url}#/`);
     await openPart(two.page, 'Bridge');
+    assert.equal(await two.page.locator('.videos li').count(), 2);
     await two.page.locator('.videos button').first().click();
     await two.page.waitForFunction(() => document.querySelector('dialog video')?.currentTime > 0.2);
-    await two.page.click('[data-do="close"]');
+    await two.page.click('[data-close]');
     await log(two.page, 130);
     await toast(two.page, '130 bpm logged');
     await two.page.goto(`${two.site.url}#/settings`);
@@ -269,12 +295,49 @@ const tests = {
     await stop();
   },
 
+  async 'a cut-off or broken release never leaves the installed app unusable'() {
+    const { site, context, page: firstPage, stop } = await start();
+    await firstPage.waitForFunction(() => navigator.serviceWorker.controller);
+    let page = firstPage;
+    // A new window each time, so that no script is left over in memory.
+    const relaunch = async () => {
+      if (engine === 'chromium') await (await context.newCDPSession(page)).send('Network.clearBrowserCache');
+      await page.close();
+      page = await context.newPage();
+      await page.goto(site.url);
+    };
+    const copies = () => page.evaluate(() => caches.keys());
+    const [first] = await copies();
+    // The connection drops halfway through an update.
+    site.changed['js/score.js'] = readFileSync(join(root, 'js/score.js'), 'utf8').replace('DEFAULT_PARTS', 'RENAMED');
+    site.cut = 'js/zip.js';
+    await relaunch();
+    await page.waitForSelector('.parts');
+    await page.waitForTimeout(3500);
+    assert.deepEqual(await copies(), [first], 'nothing is saved from half an update');
+    // A release that cannot start gets through.
+    site.cut = null;
+    await page.evaluate(() => navigator.serviceWorker.controller.postMessage('refresh'));
+    await page.waitForFunction((old) => caches.keys().then((names) => !names.includes(old)), first);
+    problems.expected = true;
+    await relaunch();
+    await page.getByText('Sonaten did not start').waitFor();
+    // The next release repairs it, without any help from the app itself.
+    site.changed = {};
+    await relaunch();
+    await page.waitForTimeout(3500);
+    await page.getByRole('button', { name: 'Try again' }).click();
+    await page.waitForSelector('.parts');
+    problems.expected = false;
+    await stop();
+  },
+
   async 'a video larger than one piece survives, and leftovers of a cut-off save are cleared'() {
     const { page, stop } = await start();
     const big = join(temp, 'big.webm');
     writeFileSync(big, Buffer.concat([readFileSync(clip), Buffer.alloc(20_000_000, 5)]));
     await openPart(page, 'Codetta');
-    await page.setInputFiles('#choose', big);
+    await pick(page, big);
     await toast(page, 'Video saved.');
     await page.evaluate(async () => {
       const db = await import('./js/db.js');
@@ -290,8 +353,77 @@ const tests = {
     await page.waitForTimeout(300);
     assert.deepEqual(await kept(), [0, 1, 2]);
     await page.locator('.videos button').click();
-    const [download] = await Promise.all([page.waitForEvent('download'), page.click('[data-do="save-video"]')]);
+    const [download] = await Promise.all([page.waitForEvent('download'), page.click('#save-video')]);
     assert.ok(readFileSync(await download.path()).equals(readFileSync(big)), 'every byte is intact');
+    await stop();
+  },
+
+  async 'a redraw while filming or typing loses nothing, and leaving mid-save is guarded'() {
+    const { page, stop } = await start();
+    await openPart(page, 'Codetta');
+    await log(page, 100);
+    await toast(page, '100 bpm logged');
+    await slowSaving(page);
+    await pick(page, clip);
+    await page.getByText('Saving video…').waitFor();
+    const [camera] = await Promise.all([page.waitForEvent('filechooser'), page.click('#add-video')]);
+    await page.click('[data-step="5"]');
+    await page.fill('#log-date', '2026-02-03');
+    await page.evaluate(() => navigator.serviceWorker.dispatchEvent(new MessageEvent('message', { data: 'updated' })));
+    assert.equal(await page.locator('#toast', { hasText: 'new version' }).isVisible(), false, 'no reload is offered during a save');
+    assert.ok(await page.evaluate(() => !dispatchEvent(new Event('beforeunload', { cancelable: true }))), 'closing the page asks first');
+    await page.click('[data-do="edit-part"]');
+    await page.click('#delete-part');
+    await toast(page, 'Wait until the videos are saved.');
+    await page.click('[data-close]');
+    await page.evaluate(() => window.finishSaving());
+    await page.locator('.videos li').waitFor();
+    assert.equal(await page.inputValue('#bpm'), '105', 'the tempo being entered is kept');
+    assert.equal(await page.inputValue('#log-date'), '2026-02-03');
+    await comeBack(page);
+    await page.waitForTimeout(100);
+    assert.equal(await page.inputValue('#bpm'), '105');
+    await camera.setFiles(clip);
+    await page.waitForFunction(() => { window.finishSaving?.(); return document.querySelectorAll('.videos li').length === 2; });
+    assert.equal(await page.locator('.videos b', { hasText: '100 bpm' }).count(), 2);
+    await stop();
+  },
+
+  async 'a part can have its own target'() {
+    const { page, stop } = await start();
+    await openPart(page, 'Cadenza');
+    await page.getByText('Measure the tempo in bars 177').waitFor();
+    await page.click('[data-do="edit-part"]');
+    await page.fill('#part-target', '5');
+    await page.locator('dialog [type=submit]').click();
+    await page.getByText('The target must be').waitFor();
+    await page.fill('#part-target', '100');
+    await page.locator('dialog [type=submit]').click();
+    await toast(page, 'Part saved.');
+    await log(page, 100);
+    await toast(page, 'Whole piece: 6%.');
+    await page.getByText('100% of 100').waitFor();
+    await stop();
+  },
+
+  async 'dates can be typed for a video, and wrong tempos are not stored'() {
+    const { page, stop } = await start({ isMobile: false, hasTouch: false, viewport: { width: 1000, height: 800 } });
+    await openPart(page, 'Codetta');
+    await pick(page, clip);
+    await toast(page, 'Video saved. Open it to add the tempo.');
+    await page.locator('.videos button').click();
+    if (engine === 'webkit') await page.fill('#video-date', '2025-11-03'); // no typing by parts there
+    else {
+      await page.click('#video-date', { position: { x: 20, y: 20 } });
+      await page.keyboard.type('11032025');
+    }
+    await page.fill('#video-bpm', '90');
+    await page.locator('#video-bpm').blur();
+    await page.locator('.videos', { hasText: '3 Nov 2025' }).locator('b', { hasText: '90 bpm' }).waitFor();
+    await page.fill('#video-bpm', '999');
+    await page.click('[data-close]');
+    await toast(page, 'The change was not saved.');
+    assert.equal(await page.locator('.videos b').textContent(), '90 bpm');
     await stop();
   },
 
@@ -299,17 +431,30 @@ const tests = {
     const { page, stop } = await start({ viewport: { width: 320, height: 640 } });
     const fits = async (where) => assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0, where);
     await fits('home');
+    await page.click('[data-do="new-part"]');
+    await page.fill('#part-name', 'W'.repeat(60));
+    await page.locator('dialog [type=submit]').click();
+    await page.locator('.name', { hasText: 'WWW' }).waitFor();
+    await fits('home with a long name');
+    await openPart(page, 'WWW');
+    await fits('part with a long name');
+    await home(page);
     await openPart(page, 'First theme and arpeggios');
     await fits('part');
     await page.evaluate(() => {
       const put = IDBObjectStore.prototype.put;
       IDBObjectStore.prototype.put = function (value) {
-        if (this.name === 'videos') throw new DOMException('full', 'QuotaExceededError');
+        if (this.name === 'files' && value.n === 1) throw new DOMException('full', 'QuotaExceededError');
         return put.call(this, value);
       };
     });
-    await page.setInputFiles('#choose', clip);
-    await toast(page, 'This device is out of storage for the app.');
+    const big = join(temp, 'too-big.webm');
+    writeFileSync(big, Buffer.alloc(9_000_000, 5));
+    await pick(page, big);
+    await page.getByText('This device is out of storage for the app.').waitFor();
+    const [copy] = await Promise.all([page.waitForEvent('download'), page.click('dialog [data-file]')]);
+    assert.ok(readFileSync(await copy.path()).equals(readFileSync(big)), 'the recording can still be rescued');
+    await page.click('[data-close]');
     assert.equal(await page.locator('.videos li').count(), 0, 'no half-saved video is left behind');
     const pieces = () => page.evaluate(() => new Promise((done) => {
       indexedDB.open('sonaten').onsuccess = ({ target: { result: db } }) => {

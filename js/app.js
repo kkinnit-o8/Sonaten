@@ -1,12 +1,13 @@
 import * as db from './db.js';
 import { createBackup, readBackup, restoreBackup } from './backup.js';
 import { contour, drawTempoChart } from './charts.js';
-import { $, html, icons, toast } from './dom.js';
+import { $, html, icons } from './dom.js';
 import {
   BARS, MAX_BPM, MIN_BPM, barProgress, bestTempos, dailyBest, dayOf, formatAgo, formatBytes, formatDay,
-  formatDuration, gaps, isDay, newestFirst, overall, parseDay, partProblem, percent, progress, validBpm,
-  videoFileName,
+  formatDuration, gaps, isDay, newestFirst, overall, parseDay, partProblem, percent, progress, targetOf,
+  tempoOn, validBpm, videoFileName,
 } from './model.js';
+import { closeDialog, confirmDialog, openDialog, toast, whenDialogIsFree } from './overlay.js';
 import { SECTIONS, sectionOf, tipFor } from './score.js';
 import { inspectVideo } from './video.js';
 
@@ -15,12 +16,19 @@ const dialog = $('#dialog');
 
 const isApple = /iPad|iPhone|iPod/.test(navigator.userAgent)
   || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const isSafari = /safari/i.test(navigator.userAgent) && !/chrom|android|crios|fxios|edg/i.test(navigator.userAgent);
 const isInstalled = navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
-const hasCamera = matchMedia('(pointer: coarse)').matches;
+// On iOS the ordinary picker already offers the camera. Android's does not.
+const needsRecordButton = !isApple && matchMedia('(pointer: coarse)').matches;
 
 let state;
 let installPrompt = null;
 let homeScroll = 0;
+let allLogsShown = false;
+const saving = new Set(); // ids of the parts that a video is being saved to
+let job = null; // the backup or restore that is running
+
+const isBusy = () => saving.size > 0 || job !== null;
 
 const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 const barsText = ({ start, end }) => (start === end ? `Bar ${start}` : `Bars ${start}–${end}`);
@@ -55,7 +63,8 @@ function homeView() {
     </header>
     <main class="wrap">
       ${installNotice()}
-      ${!state.logs.length && html`<p class="hint">Tap a part and log the tempo you can play it at. The piece fills in as your parts get closer to ${target()} bpm.</p>`}
+      ${!state.parts.length && html`<p class="hint">There are no parts. Add one to start tracking.</p>`}
+      ${!state.logs.length && state.parts.length > 0 && html`<p class="hint">Tap a part and log the tempo you can play it at. The piece fills in as your parts get closer to ${target()} bpm.</p>`}
       <div class="movement">
         ${SECTIONS.map((section) => {
           const parts = state.parts.filter((p) => sectionOf(p) === section);
@@ -83,7 +92,7 @@ function trend(total) {
 function partRow(part, bpm) {
   const videos = state.videos.filter((v) => v.partId === part.id).length;
   const last = state.logs.filter((l) => l.partId === part.id).sort(newestFirst)[0];
-  const done = progress(bpm, target());
+  const done = progress(bpm, targetOf(part, target()));
   return html`<li><a href="#/part/${encodeURIComponent(part.id)}">
     <span class="name">${part.name}</span>
     <span class="meta">${[barsText(part), last && formatAgo(last.date), videos > 0 && plural(videos, 'video'), done >= 1 && 'At tempo'].filter(Boolean).join(' · ')}</span>
@@ -94,9 +103,11 @@ function partRow(part, bpm) {
 
 function installNotice() {
   if (isInstalled || state.settings.installHidden) return null;
-  if (isApple) {
-    return html`<aside class="notice"><p><strong>Install Sonaten before you start.</strong> In Safari, tap Share, then Add to Home Screen, with Open as Web App switched on.
-      The installed app keeps its own tempos and videos, separate from this browser page.</p>
+  if (isApple || isSafari) {
+    return html`<aside class="notice"><p><strong>Install Sonaten before you start.</strong> ${isApple
+      ? 'In Safari, tap Share, then Add to Home Screen, with Open as Web App switched on.'
+      : 'In the menu bar, choose File, then Add to Dock.'}
+      Safari deletes what you save on this page after a week without a visit. The installed app keeps its own tempos and videos.</p>
       <button class="button quiet" type="button" data-do="hide-install">Not now</button></aside>`;
   }
   if (!installPrompt) return null;
@@ -112,9 +123,9 @@ function partView(part) {
   const videos = state.videos.filter((v) => v.partId === part.id).sort(newestFirst);
   const best = bestTempos(state.logs);
   const bpm = best.get(part.id);
-  const done = percent(progress(bpm, target()));
-  const suggested = logs[0]?.bpm ?? Math.round(target() / 2);
-  const shown = 6;
+  const goal = targetOf(part, target());
+  const suggested = logs[0]?.bpm ?? Math.round(goal / 2);
+  const shown = allLogsShown ? Infinity : 6;
   return html`
     <header class="lid part">
       <div class="wrap">
@@ -125,8 +136,8 @@ function partView(part) {
         <h1 tabindex="-1">${part.name} <span>${sectionOf(part).name}, ${barsText(part).toLowerCase()}</span></h1>
         ${contour(barProgress([part], best, target()), part.start, part.end)}
         <p class="goal">${bpm
-          ? html`Best tempo <b>${bpm}</b> bpm, ${done}% of ${target()}`
-          : html`No tempo yet. The target is ${target()} bpm.`}</p>
+          ? html`Best tempo <b>${bpm}</b> bpm, ${percent(progress(bpm, goal))}% of ${goal}`
+          : html`No tempo yet. The target is ${goal} bpm.`}</p>
       </div>
     </header>
     <main class="wrap columns">
@@ -158,13 +169,11 @@ function partView(part) {
       <section>
         <h2>Videos</h2>
         <div class="add-video">
-          ${hasCamera && html`<label class="button primary">${icons.film} Record
-            <input class="visually-hidden" id="record" type="file" accept="video/*" capture="environment" data-video></label>`}
-          <label class="button ${!hasCamera && 'primary'}">${icons.plus} ${hasCamera ? 'Choose video' : 'Add video'}
-            <input class="visually-hidden" id="choose" type="file" accept="video/*" multiple data-video></label>
+          ${needsRecordButton && html`<button class="button primary" type="button" id="record-video" data-do="pick" data-input="record">${icons.film} Record</button>`}
+          <button class="button ${!needsRecordButton && 'primary'}" type="button" id="add-video" data-do="pick" data-input="choose">${icons.plus} ${needsRecordButton ? 'Choose video' : 'Add video'}</button>
         </div>
         <p class="saving" id="saving" role="status" hidden></p>
-        ${isApple && html`<p class="hint">For the best quality, film with the Camera app and choose the video here. The original stays in Photos.</p>`}
+        ${isApple && html`<p class="hint">For the best quality, film with the Camera app and add the video here. The original stays in Photos.</p>`}
         ${videos.length
           ? html`<ul class="videos">${videos.map((video) => html`<li><button type="button" data-do="play" data-id="${video.id}">
               <span class="frame">${video.thumb ? html`<img src="${video.thumb}" alt="" loading="lazy">` : icons.film}
@@ -177,15 +186,28 @@ function partView(part) {
 
 const currentPart = () => state.parts.find((p) => location.hash === `#/part/${encodeURIComponent(p.id)}`);
 
+// A second tap within half a second is a slip of the finger, not a new wish. It
+// would hit whatever the redraw has just put under it.
+let lastTap = -Infinity;
+function isDoubleTap() {
+  const now = performance.now();
+  if (now - lastTap < 500) return true;
+  lastTap = now;
+  return false;
+}
+
 async function logTempo(form) {
   const part = currentPart();
   const bpm = validBpm(form.bpm.value);
-  const date = form.date.value;
+  // The page may have been open since yesterday: an untouched date means today.
+  const date = form.date.value === form.date.defaultValue ? dayOf() : form.date.value;
   if (!bpm) return fieldError(form.bpm, `Enter a whole number from ${MIN_BPM} to ${MAX_BPM}.`);
   if (!isDay(date) || date > dayOf()) return fieldError(form.date, 'Choose today or an earlier date.');
+  if (isDoubleTap()) return;
   const log = { id: db.newId(), partId: part.id, bpm, date, createdAt: Date.now() };
   await db.put('logs', log);
-  await refresh();
+  navigator.storage?.persist?.().catch(() => {});
+  await refresh({ keepInput: false });
   toast(`${bpm} bpm logged. Whole piece: ${percent(wholePiece())}%.`, { action: 'Undo', onAction: () => attempt(async () => { await db.remove('logs', log.id); await refresh(); }) });
 }
 
@@ -196,50 +218,86 @@ function fieldError(input, message) {
 }
 
 async function deleteLog(id) {
+  if (isDoubleTap()) return;
+  const byKeyboard = document.activeElement?.matches(':focus-visible');
   const log = state.logs.find((l) => l.id === id);
   await db.remove('logs', id);
   await refresh();
-  toast(`${log.bpm} bpm deleted.`, { action: 'Undo', onAction: () => attempt(async () => { await db.put('logs', log); await refresh(); }) });
+  toast(`${log.bpm} bpm deleted.`, {
+    action: 'Undo', focus: byKeyboard, onAction: () => attempt(async () => { await db.put('logs', log); await refresh(); }),
+  });
 }
 
 /* ---------- Videos ---------- */
 
-let savingVideos = 0;
+const outOfSpace = (error) => error?.name === 'QuotaExceededError';
+// What Safari says when a private window is asked to store a video.
+const cannotStore = (error) => error?.name === 'UnknownError' || error?.name === 'DataCloneError';
+const why = (error) => (outOfSpace(error) ? 'This device is out of storage for the app.'
+  : cannotStore(error) ? 'The browser could not store it. A private window can’t keep videos, so use a normal one.'
+    : error?.message || 'Something went wrong. Try again.');
 
 async function addVideos(input) {
-  const part = currentPart();
+  const part = state.parts.find((p) => p.id === input.dataset.part);
   const files = [...input.files];
   input.value = '';
-  if (!files.length) return;
+  if (!files.length || !part) return;
   const wrong = files.find((f) => f.type && !f.type.startsWith('video/'));
   if (wrong) return toast(`${wrong.name} is not a video.`);
+  if (saving.size) toast('This video is saved after the one before it.');
+  await inTurn(() => saveVideos(part, files));
+}
+
+let queue = Promise.resolve();
+/** Saves one batch at a time, so a phone never copies two large videos at once. */
+const inTurn = (work) => { queue = queue.then(work, work); return queue; };
+
+async function saveVideos(part, files) {
   navigator.storage?.persist?.().catch(() => {});
-  const bpm = bestTempos(state.logs).get(part.id) ?? null;
-  let saved = 0;
-  savingVideos++;
-  try {
-    for (const file of files) {
-      const label = files.length > 1 ? `Saving video ${saved + 1} of ${files.length}…` : 'Saving video…';
-      showSaving(label);
+  const saved = [];
+  const failed = [];
+  let problem = null;
+  saving.add(part.id);
+  for (const [i, file] of files.entries()) {
+    if (outOfSpace(problem)) { failed.push(file); continue; }
+    const label = files.length > 1 ? `Saving video ${i + 1} of ${files.length}…` : 'Saving video…';
+    showSaving(label);
+    try {
       const info = await inspectVideo(file);
       // iOS hands over a fresh copy, so its date says nothing about the recording.
       const taken = !isApple && file.lastModified > 0 && file.lastModified < Date.now() ? dayOf(file.lastModified) : dayOf();
       const now = Date.now();
-      await db.addVideo({
-        id: db.newId(), partId: part.id, bpm, date: taken, createdAt: now, updatedAt: now,
+      const video = {
+        id: db.newId(), partId: part.id, bpm: tempoOn(state.logs, part.id, taken), date: taken, createdAt: now, updatedAt: now,
         name: file.name, type: file.type, size: file.size, ...info,
-      }, file, (part) => showSaving(`${label} ${percent(part)}%`));
-      saved++;
+      };
+      await db.addVideo(video, file, (share) => showSaving(`${label} ${percent(share)}%`));
+      saved.push(video);
+    } catch (error) {
+      console.error(error);
+      problem = error;
+      failed.push(file);
     }
-    toast(saved === 1 ? 'Video saved.' : `${saved} videos saved.`);
-  } catch (error) {
-    const kept = saved ? `${plural(saved, 'video')} saved, but the next one was not.` : 'The video was not saved.';
-    toast(`${kept} ${error?.name === 'QuotaExceededError' ? 'This device is out of storage for the app.' : 'Try again. A private window can’t store videos.'}`, { stay: true, action: 'OK', onAction() {} });
-  } finally {
-    savingVideos--;
-    showSaving(null);
-    await refresh();
   }
+  saving.delete(part.id);
+  showSaving(null);
+  await refresh();
+  if (failed.length) whenDialogIsFree(() => offerRescue(part, saved.length, failed, problem));
+  else if (saved.length > 1) toast(`${saved.length} videos saved.`);
+  else toast(saved[0].bpm ? `Video saved at ${saved[0].bpm} bpm. Open it to change that.` : 'Video saved. Open it to add the tempo.');
+  jobDone();
+}
+
+/** A fresh recording exists nowhere else, so a failed save must not be the end of it. */
+function offerRescue(part, savedCount, failed, problem) {
+  const names = failed.map((file) => `${part.name} ${dayOf()} ${file.name}`);
+  openDialog(html`<p>${savedCount > 0 && `${plural(savedCount, 'video')} saved, ${failed.length} not. `}${why(problem)}</p>
+    <p>If you have no other copy, save it to your device now. It is gone once you close this.</p>
+    <div class="actions">${failed.map((file, i) => html`<button class="button" type="button" data-file="${i}">Save a copy of ${file.name} (${formatBytes(file.size)})</button>`)}</div>`,
+  failed.length > 1 ? `${failed.length} videos were not saved` : 'The video was not saved');
+  dialog.querySelectorAll('[data-file]').forEach((button) => {
+    button.onclick = () => attempt(() => saveFile(failed[button.dataset.file], names[button.dataset.file]));
+  });
 }
 
 function showSaving(text) {
@@ -249,56 +307,88 @@ function showSaving(text) {
   box.textContent = text ?? '';
 }
 
+const askToDeleteVideo = (id) => confirmDialog({
+  title: 'Delete this video?',
+  text: 'The file is removed from this device. It can’t be brought back unless you have saved a copy or a backup.',
+  action: 'Delete video',
+  onConfirm: () => attempt(async () => { await db.removeVideo(id); await refresh(); toast('Video deleted.'); }),
+});
+
 async function playVideo(id) {
   const video = state.videos.find((v) => v.id === id);
   const part = state.parts.find((p) => p.id === video.partId);
-  const blob = await db.videoFile(video);
-  if (!blob) return toast('The file for this video is missing on this device.');
+  const title = `${part.name}, ${barsText(part).toLowerCase()}`;
+  const blob = await db.videoFile(video).catch(() => null);
+  const readable = blob && await blob.slice(0, 1).arrayBuffer().then((b) => b.byteLength === 1, () => false);
+  if (!readable) {
+    openDialog(html`<p>The file for this video can’t be read any more. If you have a backup, delete the video here and then restore the backup.</p>
+      <div class="actions"><button class="button danger" type="button" id="delete-video">Delete video</button></div>`, title);
+    $('#delete-video').onclick = () => askToDeleteVideo(id);
+    return;
+  }
   const url = URL.createObjectURL(blob);
   openDialog(html`<div class="player">
     <video src="${url}" controls playsinline autoplay></video>
-    <p class="error" hidden>This browser can’t play this video format. Save the file to open it in another app.</p>
-    <form class="fields" data-id="${id}" novalidate>
+    <p class="error" id="unplayable" hidden>This browser can’t play this video format. Save the file to open it in another app.</p>
+    <form class="fields" novalidate>
       <label>Date <input id="video-date" name="date" type="date" value="${video.date}" max="${dayOf()}" required></label>
       <label>Tempo, bpm <input id="video-bpm" name="bpm" type="number" inputmode="numeric" min="${MIN_BPM}" max="${MAX_BPM}" value="${video.bpm}"></label>
+      <p class="error wide" id="video-problem" role="alert" hidden></p>
     </form>
     <div class="actions">
-      <button class="button" type="button" data-do="save-video">Save a copy (${formatBytes(blob.size)})</button>
-      <button class="button danger" type="button" data-do="delete-video">Delete video</button>
-    </div></div>`, `${part.name}, ${barsText(part).toLowerCase()}`, () => {
-    const player = $('video', dialog);
+      <button class="button" type="button" id="save-video">Save a copy (${formatBytes(blob.size)})</button>
+      <button class="button danger" type="button" id="delete-video">Delete video</button>
+    </div></div>`, title, () => {
+    player.onerror = null;
     player.pause();
     player.removeAttribute('src');
     player.load();
     URL.revokeObjectURL(url);
+    const problem = saveDetails();
+    if (problem) toast(`The change was not saved. ${problem}`);
   });
   const player = $('video', dialog);
-  player.onerror = () => { player.hidden = true; $('.error', dialog).hidden = false; };
+  player.onerror = () => { player.hidden = true; $('#unplayable').hidden = false; };
+
   const form = $('form', dialog);
-  form.onsubmit = (event) => event.preventDefault();
-  form.onchange = () => attempt(async () => {
-    const bpm = form.bpm.value === '' && !form.bpm.validity.badInput ? null : validBpm(form.bpm.value);
-    if (bpm === null && form.bpm.value !== '') return fieldError(form.bpm, `Enter a whole number from ${MIN_BPM} to ${MAX_BPM}.`);
-    if (!isDay(form.date.value) || form.date.value > dayOf()) return fieldError(form.date, 'Choose today or an earlier date.');
-    Object.assign(video, { bpm, date: form.date.value, updatedAt: Date.now() });
-    await db.put('videos', video);
-    await refresh();
+  /** Stores date and tempo if they changed. Returns what is wrong with them, or null. */
+  function saveDetails() {
+    const empty = form.bpm.value === '' && !form.bpm.validity.badInput;
+    const bpm = empty ? null : validBpm(form.bpm.value);
+    const date = form.date.value;
+    if (!empty && !bpm) return `Enter a tempo from ${MIN_BPM} to ${MAX_BPM}, or leave it empty.`;
+    if (!isDay(date) || date > dayOf()) return 'Choose today or an earlier date.';
+    if (bpm !== video.bpm || date !== video.date) {
+      Object.assign(video, { bpm, date, updatedAt: Date.now() });
+      attempt(async () => { await db.put('videos', video); await refresh(); });
+    }
+    return null;
+  }
+  form.onsubmit = (event) => { event.preventDefault(); document.activeElement.blur(); };
+  // Only once a field is left: date fields report a change after every key.
+  const problemBox = $('#video-problem');
+  form.addEventListener('focusout', () => {
+    const problem = saveDetails();
+    problemBox.hidden = !problem;
+    problemBox.textContent = problem ?? '';
   });
-  $('[data-do="save-video"]', dialog).onclick = () => attempt(() => saveFile(blob, videoFileName(video, part.name)));
-  $('[data-do="delete-video"]', dialog).onclick = () => confirmDialog({
-    title: 'Delete this video?',
-    text: 'The file is removed from this device. It can’t be brought back unless you have saved a copy or a backup.',
-    action: 'Delete video',
-    run: async () => { await db.removeVideo(id); await refresh(); toast('Video deleted.'); },
-  });
+  $('#save-video').onclick = () => attempt(() => saveFile(blob, videoFileName(video, part.name)));
+  $('#delete-video').onclick = () => askToDeleteVideo(id);
 }
 
-/** Hands a file to the user: the share sheet on iPhone and iPad, a download elsewhere. False if they cancel. */
+/**
+ * Hands a file to the user: the share sheet on iPhone and iPad, a download
+ * elsewhere (Chrome on Android refuses to share large files and most video
+ * types). Returns false if they cancel.
+ */
 async function saveFile(blob, name) {
   if (isApple) {
     const file = new File([blob], name, { type: blob.type });
     if (navigator.canShare?.({ files: [file] })) {
-      try { await navigator.share({ files: [file] }); return true; } catch (error) { if (error.name === 'AbortError') return false; }
+      try { await navigator.share({ files: [file] }); return true; } catch (error) {
+        // Cancelled, or the share sheet from an earlier tap is still open.
+        if (error.name === 'AbortError' || error.name === 'InvalidStateError') return false;
+      }
     }
   }
   const link = document.createElement('a');
@@ -313,27 +403,29 @@ async function saveFile(blob, name) {
 
 function editPart(part) {
   const [gap] = gaps(state.parts);
-  const draft = part ?? { name: '', start: gap?.[0] ?? 1, end: gap?.[1] ?? BARS };
+  const draft = part ?? { id: db.newId(), name: '', start: gap?.[0] ?? 1, end: gap?.[1] ?? BARS };
   openDialog(html`<form class="fields" novalidate>
       <label class="wide">Name <input id="part-name" name="name" type="text" maxlength="60" value="${draft.name}" autocomplete="off" required></label>
       <label>First bar <input id="part-start" name="start" type="number" inputmode="numeric" min="1" max="${BARS}" value="${draft.start}" required></label>
       <label>Last bar <input id="part-end" name="end" type="number" inputmode="numeric" min="1" max="${BARS}" value="${draft.end}" required></label>
+      <label class="wide">Target tempo for this part, bpm <input id="part-target" name="target" type="number" inputmode="numeric" min="${MIN_BPM}" max="${MAX_BPM}" value="${draft.target}" placeholder="${target()}, like the rest"></label>
       <p class="hint wide">To split a part in two, shorten it here, then add a new part for the bars that are left over.
         Here the piece has ${BARS} bars. If your score ends at bar 201, subtract one from its bar numbers after bar 65.</p>
       <p class="error wide" role="alert" hidden></p>
       <div class="actions wide">
         <button class="button primary" type="submit">${part ? 'Save part' : 'Add part'}</button>
-        ${part && html`<button class="button danger" type="button" data-do="delete-part">Delete part</button>`}
+        ${part && html`<button class="button danger" type="button" id="delete-part">Delete part</button>`}
       </div>
     </form>`, part ? 'Edit part' : 'Add a part');
   const form = $('form', dialog);
   form.onsubmit = (event) => {
     event.preventDefault();
     const next = {
-      id: part?.id ?? db.newId(),
+      id: draft.id,
       name: form.elements.name.value.trim(),
       start: Number(form.start.value || NaN),
       end: Number(form.end.value || NaN),
+      target: form.elements.target.value === '' && !form.elements.target.validity.badInput ? null : Number(form.elements.target.value || NaN),
       updatedAt: Date.now(),
     };
     const problem = partProblem(next);
@@ -342,21 +434,22 @@ function editPart(part) {
     if (problem) return;
     attempt(async () => {
       await db.put('parts', next);
-      dialog.close();
+      closeDialog();
       await refresh();
       toast(part ? 'Part saved.' : `${next.name} added.`);
     });
   };
-  const deleteButton = $('[data-do="delete-part"]', dialog);
+  const deleteButton = $('#delete-part');
   if (deleteButton) deleteButton.onclick = () => {
+    if (isBusy()) return toast('Wait until the videos are saved.');
     const logs = state.logs.filter((l) => l.partId === part.id).length;
     const videos = state.videos.filter((v) => v.partId === part.id).length;
     const lost = [logs && plural(logs, 'logged tempo'), videos && plural(videos, 'video')].filter(Boolean).join(' and ');
-    confirmDialog({
+    return confirmDialog({
       title: `Delete ${part.name}?`,
       text: lost ? `This also deletes its ${lost} from this device. It can’t be undone.` : 'It has no tempos or videos yet.',
       action: 'Delete part',
-      run: async () => { await db.removePart(part.id); location.hash = '#/'; await refresh(); toast(`${part.name} deleted.`); },
+      onConfirm: () => attempt(async () => { await db.removePart(part.id); location.hash = '#/'; await refresh(); toast(`${part.name} deleted.`); }),
     });
   };
 }
@@ -373,9 +466,10 @@ function settingsView() {
     <main class="wrap narrow">
       <section>
         <h2>Target tempo</h2>
-        <p>The tempo that counts as 100%, in quarter notes per minute. Most recordings are roughly between 145 and 175.</p>
+        <p>The tempo that counts as 100%, in quarter notes per minute. 160 is a full performance tempo. Pianists often take
+          the second theme and the chords a little slower, so you can also give a part its own target under Edit part.</p>
         <form class="log" data-submit="target" novalidate><div class="log-row">
-          <label class="date">${icons.note} = <input id="target" name="bpm" type="number" inputmode="numeric" min="${MIN_BPM}" max="${MAX_BPM}" value="${target()}" required></label>
+          <label class="date"><span class="visually-hidden">Target tempo in quarter notes per minute</span><span aria-hidden="true">${icons.note} =</span> <input id="target" name="bpm" type="number" inputmode="numeric" min="${MIN_BPM}" max="${MAX_BPM}" value="${target()}" required></label>
           <button class="button primary" type="submit">Save target</button>
         </div></form>
       </section>
@@ -390,38 +484,36 @@ function settingsView() {
         <p class="saving" id="saving" role="status" hidden></p>
         <h3>Restore</h3>
         <p>Restoring adds what is in the backup. Nothing already on this device is deleted. If the backup has several files, choose them all.</p>
-        <label class="button">Choose a backup<input class="visually-hidden" id="restore" type="file" accept=".zip,application/zip" multiple data-restore></label>
+        <button class="button" type="button" id="choose-backup" data-do="pick" data-input="restore">Choose a backup</button>
       </section>
       <section>
         <h2>Storage</h2>
-        <p id="storage">${plural(state.videos.length, 'video')}, ${formatBytes(size)}.</p>
+        <p>${plural(state.videos.length, 'video')}, ${formatBytes(size)}. <span id="storage"></span></p>
       </section>
     </main>`;
 }
 
 async function describeStorage() {
   const box = $('#storage');
-  const [estimate, kept] = await Promise.all([
-    navigator.storage?.estimate?.().catch(() => null), navigator.storage?.persisted?.().catch(() => false),
-  ]);
-  if (!box?.isConnected || !estimate?.quota) return;
-  const free = Math.max(0, estimate.quota - estimate.usage);
-  box.textContent += ` There is room for about ${formatBytes(free)} more. ${kept
+  const kept = await navigator.storage?.persisted?.().catch(() => false);
+  box.textContent = kept
     ? 'The browser has agreed not to clear this data on its own.'
-    : 'If this device runs low on space, the browser may clear the data, so keep a backup.'}`;
+    : isSafari && !isInstalled
+      ? 'Safari deletes this data after a week without a visit, unless you install the app. Keep a backup.'
+      : 'If this device runs low on space, the browser may clear this data, so keep a backup.';
 }
 
-let working = false;
 /** Runs one long job at a time, with its progress shown on the settings page. */
-async function longJob(label, job) {
-  if (working) return toast('Wait for the current job to finish.');
-  working = true;
+async function longJob(label, work) {
+  if (job) return toast('Wait for the current job to finish.');
+  job = label;
   showSaving(label);
   try {
-    return await job((part) => showSaving(`${label} ${percent(part)}%`));
+    return await work((share) => { job = `${label} ${percent(share)}%`; showSaving(job); });
   } finally {
-    working = false;
+    job = null;
     showSaving(null);
+    jobDone();
   }
 }
 
@@ -431,6 +523,10 @@ const SHARE_LIMIT = isApple ? 250e6 : Infinity;
 const backUp = (withVideos) => longJob('Preparing backup…', async (onProgress) => {
   const { files, skipped } = await createBackup({ withVideos, limit: SHARE_LIMIT, onProgress });
   // Browsers only allow saving right after a tap, so ask for one now.
+  whenDialogIsFree(() => offerBackup(files, skipped));
+});
+
+function offerBackup(files, skipped) {
   openDialog(html`
     <p>${files.length > 1
       ? `Your videos are split over ${files.length} files, because larger ones can’t be shared from this device. Save every one of them.`
@@ -443,10 +539,10 @@ const backUp = (withVideos) => longJob('Preparing backup…', async (onProgress)
       const { blob, name } = files[button.dataset.file];
       if (!await saveFile(blob, name)) return;
       button.classList.remove('primary');
-      if (!$('[data-file].primary', dialog)) dialog.close();
+      if (!$('[data-file].primary', dialog)) closeDialog();
     });
   });
-});
+}
 
 const restore = (files) => longJob('Reading backup…', async () => {
   const backups = [];
@@ -454,13 +550,13 @@ const restore = (files) => longJob('Reading backup…', async () => {
   const count = (key) => Math.max(...backups.map((b) => b[key].length));
   const videos = backups.reduce((n, b) => n + b.videos.length, 0);
   const { savedAt } = backups[0];
-  confirmDialog({
+  whenDialogIsFree(() => confirmDialog({
     title: files.length > 1 ? 'Restore these backups?' : 'Restore this backup?',
     text: `${plural(count('parts'), 'part')}, ${plural(count('logs'), 'logged tempo')} and ${plural(videos, 'video')}${
       savedAt ? `, saved ${formatDay(dayOf(savedAt))}` : ''}.`,
     action: 'Restore',
     calm: true,
-    run: () => longJob('Restoring…', async (onProgress) => {
+    onConfirm: () => attempt(() => longJob('Restoring…', async (onProgress) => {
       if (videos) navigator.storage?.persist?.().catch(() => {});
       const added = { logs: 0, videos: 0 };
       try {
@@ -471,40 +567,9 @@ const restore = (files) => longJob('Reading backup…', async () => {
         }
         toast(`Added ${plural(added.logs, 'tempo')} and ${plural(added.videos, 'video')}.`);
       } finally { await refresh(); }
-    }),
-  });
+    })),
+  }));
 });
-
-/* ---------- Dialog ---------- */
-
-let onDialogClose = null;
-
-function tidyDialog() {
-  const cleanUp = onDialogClose;
-  onDialogClose = null;
-  cleanUp?.();
-  dialog.replaceChildren();
-}
-
-function openDialog(content, title, onClose = null) {
-  if (dialog.open) dialog.close();
-  tidyDialog();
-  dialog.innerHTML = html`<header><h2 id="dialog-title">${title}</h2>
-    <button class="icon-button" type="button" data-do="close" aria-label="Close">${icons.close}</button></header>${content}`;
-  dialog.setAttribute('aria-labelledby', 'dialog-title');
-  onDialogClose = onClose;
-  dialog.showModal();
-}
-
-function confirmDialog({ title, text, action, run, calm = false }) {
-  openDialog(html`<p>${text}</p><div class="actions">
-    <button class="button ${calm ? 'primary' : 'danger'}" type="button" data-do="confirm">${action}</button>
-    <button class="button" type="button" data-do="close">Cancel</button></div>`, title);
-  $('[data-do="confirm"]', dialog).onclick = () => { dialog.close(); attempt(run); };
-}
-
-// The event arrives a moment late, when a second dialog may already have opened.
-dialog.addEventListener('close', () => { if (!dialog.open) tidyDialog(); });
 
 /* ---------- Pages and events ---------- */
 
@@ -514,17 +579,28 @@ async function attempt(action) {
     await action();
   } catch (error) {
     console.error(error);
-    const full = error?.name === 'QuotaExceededError';
-    toast(full ? 'This device is out of storage for the app.' : error?.message || 'Something went wrong. Try again.', { stay: true, action: 'OK', onAction() {} });
+    toast(why(error), { stay: true, action: 'OK' });
   }
 }
 
-/** Reloads the data and redraws the current page in place. */
-async function refresh() {
-  const { id, tagName } = document.activeElement ?? {};
+/** Finds the same control again after a redraw. */
+const controlKey = (el) => (el?.id ? `#${el.id}` : el?.dataset?.id ? `[data-do="${el.dataset.do}"][data-id="${el.dataset.id}"]` : null);
+
+/**
+ * Reloads the data and redraws the page in place. A redraw can come at any
+ * moment, for example when a video has finished saving, so whatever is being
+ * filled in stays as it is.
+ */
+async function refresh({ keepInput = true } = {}) {
+  const page = location.hash;
   state = await db.load();
+  const focused = controlKey(app.contains(document.activeElement) ? document.activeElement : null);
+  const edited = [...app.querySelectorAll('input')].filter((input) => keepInput && input.value !== input.defaultValue)
+    .map(({ id, value }) => [id, value]);
   draw();
-  if (id && tagName === 'BUTTON') document.getElementById(id)?.focus({ preventScroll: true });
+  if (location.hash !== page) return;
+  for (const [id, value] of edited) if ($(`#${id}`)) $(`#${id}`).value = value;
+  if (focused) $(focused, app)?.focus({ preventScroll: true });
 }
 
 function draw() {
@@ -535,7 +611,7 @@ function draw() {
   document.title = part ? `${part.name} · Sonaten` : settings ? 'Settings · Sonaten' : 'Sonaten';
   if (part) drawChart();
   if (settings) describeStorage();
-  if (savingVideos) showSaving('Saving video…');
+  showSaving(settings ? job : part && saving.has(part.id) ? 'Saving video…' : null);
 }
 
 function drawChart() {
@@ -544,12 +620,13 @@ function drawChart() {
   if (!part || !box) return;
   const points = dailyBest(state.logs.filter((l) => l.partId === part.id));
   box.hidden = points.length < 2;
-  if (points.length > 1) drawTempoChart(box, points, target());
+  if (points.length > 1) drawTempoChart(box, points, targetOf(part, target()));
 }
 
 function navigate(event) {
   const from = event && new URL(event.oldURL).hash;
-  if (dialog.open) dialog.close();
+  closeDialog();
+  allLogsShown = false;
   if (event && (from === '' || from === '#/')) homeScroll = homeScrollNow;
   draw();
   const home = !currentPart() && location.hash !== '#/settings';
@@ -563,11 +640,20 @@ addEventListener('scroll', () => {
 }, { passive: true });
 
 const actions = {
-  close: () => dialog.close(),
   'new-part': () => editPart(null),
   'edit-part': () => editPart(currentPart()),
   'delete-log': (button) => deleteLog(button.dataset.id),
-  'all-logs': (button) => { app.querySelectorAll('.history [hidden]').forEach((li) => { li.hidden = false; }); button.remove(); },
+  'all-logs': () => {
+    const next = $('.history li[hidden] button');
+    allLogsShown = true;
+    draw();
+    $(controlKey(next)).focus({ preventScroll: true });
+  },
+  pick: (button) => {
+    const input = document.getElementById(button.dataset.input);
+    input.dataset.part = currentPart()?.id ?? '';
+    input.click();
+  },
   play: (button) => playVideo(button.dataset.id),
   'backup-all': () => backUp(true),
   'backup-data': () => backUp(false),
@@ -579,7 +665,7 @@ document.addEventListener('click', (event) => {
   const step = event.target.closest('[data-step]');
   if (step) {
     const input = $('#bpm');
-    const value = Number(input.value) || Math.round(target() / 2);
+    const value = Number(input.value) || Number(input.defaultValue);
     input.value = Math.min(MAX_BPM, Math.max(MIN_BPM, Math.round(value) + Number(step.dataset.step)));
     input.setCustomValidity('');
     return;
@@ -597,27 +683,25 @@ document.addEventListener('submit', (event) => {
     const bpm = validBpm(event.target.bpm.value);
     if (!bpm) return fieldError(event.target.bpm, `Enter a whole number from ${MIN_BPM} to ${MAX_BPM}.`);
     await db.setSetting('target', bpm);
-    await refresh();
+    await refresh({ keepInput: false });
     toast(`Target set to ${bpm} bpm. Whole piece: ${percent(wholePiece())}%.`);
   });
 });
 
-document.addEventListener('change', (event) => {
-  const input = event.target;
-  if ('video' in input.dataset) attempt(() => addVideos(input));
-  if ('restore' in input.dataset && input.files.length) {
-    const files = [...input.files];
-    input.value = '';
-    attempt(() => restore(files));
-  }
-});
+$('#record').onchange = (event) => attempt(() => addVideos(event.target));
+$('#choose').onchange = (event) => attempt(() => addVideos(event.target));
+$('#restore').onchange = ({ target: input }) => {
+  const files = [...input.files];
+  input.value = '';
+  if (files.length) attempt(() => restore(files));
+};
 
 addEventListener('hashchange', navigate);
 
-// Pick up changes made in another window, unless something is being filled in here.
-document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && state && !dialog.open && document.activeElement?.tagName !== 'INPUT') attempt(refresh);
-});
+// Pick up changes made in another window, and the new day after midnight.
+document.addEventListener('visibilitychange', () => { if (!document.hidden && state) attempt(refresh); });
+
+addEventListener('beforeunload', (event) => { if (isBusy()) event.preventDefault(); });
 
 let resizeFrame;
 addEventListener('resize', () => { cancelAnimationFrame(resizeFrame); if (state) resizeFrame = requestAnimationFrame(drawChart); });
@@ -625,33 +709,44 @@ addEventListener('resize', () => { cancelAnimationFrame(resizeFrame); if (state)
 addEventListener('beforeinstallprompt', (event) => {
   event.preventDefault();
   installPrompt = event;
-  if (state && !currentPart() && location.hash !== '#/settings') draw();
+  // Not while someone is reading further down: the notice would push the list away under their finger.
+  if (state && !scrollY && !currentPart() && location.hash !== '#/settings') attempt(refresh);
 });
+
+let updateReady = false;
+/** Offers a new version, but never while a reload would cut off a save. */
+function offerUpdate() {
+  updateReady = true;
+  if (!isBusy()) toast('A new version is ready.', { stay: true, action: 'Reload', onAction: () => (isBusy() ? offerUpdate() : location.reload()) });
+}
+function jobDone() {
+  if (updateReady) setTimeout(offerUpdate, 5000);
+}
 
 async function keepUpToDate() {
   if (!('serviceWorker' in navigator)) return;
-  const offer = () => toast('A new version is ready.', { stay: true, action: 'Reload', onAction: () => location.reload() });
   const hadWorker = !!navigator.serviceWorker.controller;
-  navigator.serviceWorker.addEventListener('controllerchange', () => { if (hadWorker) offer(); });
-  navigator.serviceWorker.addEventListener('message', (event) => { if (event.data === 'updated') offer(); });
+  navigator.serviceWorker.addEventListener('controllerchange', () => { if (hadWorker) offerUpdate(); });
+  navigator.serviceWorker.addEventListener('message', (event) => { if (event.data === 'updated') offerUpdate(); });
   const registration = await navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' });
-  let checked = 0;
+  // The worker checks for a new version at every start. An app that stays open asks for it here.
+  let checked = Date.now();
   const check = () => {
     if (document.hidden || Date.now() - checked < 3600000) return;
     checked = Date.now();
     registration.active?.postMessage('refresh');
     registration.update().catch(() => {});
   };
-  check();
   document.addEventListener('visibilitychange', check);
 }
 
+window.sonatenStarted = true;
 try {
   // iOS sometimes leaves a database request hanging. Say so instead of showing a blank page.
-  const tooLong = new Promise((_, reject) => { setTimeout(() => reject(new Error('Storage did not answer.')), 10000); });
+  const tooLong = new Promise((_, reject) => { setTimeout(reject, 10000, new Error('Storage did not answer.')); });
   state = await Promise.race([db.load(), tooLong]);
   navigate();
-  if (state.videos.length) navigator.storage?.persist?.().catch(() => {});
+  if (state.logs.length || state.videos.length) navigator.storage?.persist?.().catch(() => {});
   db.removeLeftovers().catch(console.error);
 } catch (error) {
   console.error(error);

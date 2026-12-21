@@ -34,6 +34,18 @@ test('playing faster than the target does not count for more than 100%', () => {
   assert.equal(m.overall(parts, new Map([['a', 300], ['b', 160]]), 160), 1);
 });
 
+test('a part with its own target is measured against that', () => {
+  const own = [{ id: 'a', start: 1, end: 100, target: 80 }, { id: 'b', start: 101, end: 200, target: null }];
+  near(m.overall(own, new Map([['a', 80], ['b', 80]]), 160), (100 + 50) / 200);
+});
+
+test('a video gets the tempo from its own time', () => {
+  const logs = [{ partId: 'a', bpm: 60, date: '2026-01-01' }, { partId: 'a', bpm: 90, date: '2026-05-01' }, { partId: 'b', bpm: 70, date: '2026-01-01' }];
+  assert.equal(m.tempoOn(logs, 'a', '2026-02-01'), 60);
+  assert.equal(m.tempoOn(logs, 'a', '2026-05-01'), 90);
+  assert.equal(m.tempoOn(logs, 'a', '2025-12-31'), null);
+});
+
 test('100% is only shown when every bar is at the target', () => {
   assert.equal(m.percent(m.overall(parts, new Map([['a', 160], ['b', 159]]), 160)), 99);
   assert.equal(m.percent(0.58), 58);

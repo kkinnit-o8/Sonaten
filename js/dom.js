@@ -31,14 +31,3 @@ export const icons = {
   film: line('M4 6h11v12H4zM15 10.5l5-3v9l-5-3'),
   note: html`<svg class="note" viewBox="0 0 10 20" role="img" aria-label="quarter note"><ellipse cx="4" cy="16.4" rx="3.7" ry="2.7" transform="rotate(-20 4 16.4)" fill="currentColor"/><path d="M7.2 15.6V1" stroke="currentColor" stroke-width="1.3"/></svg>`,
 };
-
-let toastTimer;
-/** Shows a short message at the bottom of the screen, with an optional action. */
-export function toast(message, { action, onAction, stay = false } = {}) {
-  const box = $('#toast');
-  clearTimeout(toastTimer);
-  box.innerHTML = html`<span>${message}</span>${action && html`<button type="button">${action}</button>`}`;
-  if (action) $('button', box).onclick = () => { box.hidden = true; onAction(); };
-  box.hidden = false;
-  if (!stay) toastTimer = setTimeout(() => { box.hidden = true; }, action ? 8000 : 4000);
-}

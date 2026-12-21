@@ -8,7 +8,7 @@ import { LOW, HIGH } from './contour-data.js';
 
 export { LOW, HIGH };
 
-/** Quarter notes per minute: Czerny's 1846 mark, and close to the median of recordings. */
+/** Quarter notes per minute, a full performance tempo. Czerny asked for this in 1846. */
 export const DEFAULT_TARGET = 160;
 
 export const SECTIONS = [
