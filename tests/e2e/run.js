@@ -58,7 +58,10 @@ async function start(options = {}) {
   const site = await serve();
   const context = await newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, ...options });
   const page = await context.newPage();
-  page.on('pageerror', (e) => { if (!problems.expected) problems.push(String(e)); });
+  page.on('pageerror', (e) => {
+    // WebKit says this about a page that is closed while it saves the recording.
+    if (!problems.expected && !String(e).includes('Context is stopped')) problems.push(String(e));
+  });
   page.setDefaultTimeout(8000);
   await page.goto(site.url);
   await page.waitForSelector('.parts');
@@ -142,6 +145,19 @@ const tests = {
     await heard(page, paused.at, paused.at + 4);
     await page.getByRole('button', { name: 'Play First theme, bars 102–115' }).click();
     await heard(page, 291.7, 295);
+    // The slider can be dragged past the end without losing the place.
+    const line = await page.locator('#listen-position').boundingBox();
+    const drag = (share) => page.mouse.move(line.x + line.width * share, line.y + line.height / 2);
+    await drag(0.2);
+    await page.mouse.down();
+    await drag(0.6);
+    await drag(1.2);
+    await page.waitForTimeout(900);
+    const held = await player(page);
+    assert.ok(held.at > 316 && !held.playing, `held at the end, but at ${held.at}`);
+    await drag(0.5);
+    await page.mouse.up();
+    await heard(page, 303, 312);
     await page.locator('#listen-position').fill('310.08');
     await heard(page, 309.9, 313);
     assert.match((await player(page)).text, /Bar 11[34]$/);
@@ -166,6 +182,7 @@ const tests = {
     const ended = await page.evaluate(() => window.latest);
     assert.ok(ended < 481.72 || Math.abs(ended - 479.65) < 0.1, `stopped at ${ended}, when bar 199 had begun`);
     assert.ok((await player(page)).open);
+    assert.equal(await page.innerText('#listen-time'), '0:00 / 0:02');
     await page.locator('#listen').getByRole('button', { name: 'Play', exact: true }).click();
     await heard(page, 479.5, 481.7);
     await page.click('text=Edit part');
@@ -178,14 +195,21 @@ const tests = {
 
   async 'the recording is saved once, plays offline, and makes way for videos'() {
     const { site, page, stop } = await start();
+    // The phone's own buttons, which control the recording or a video.
+    await page.addInitScript(() => {
+      window.buttons = {};
+      const set = navigator.mediaSession?.setActionHandler;
+      if (set) navigator.mediaSession.setActionHandler = (name, handler) => { window.buttons[name] = handler; set.call(navigator.mediaSession, name, handler); };
+    });
+    const phonePause = () => page.evaluate(() => (navigator.mediaSession ? typeof window.buttons.pause : null));
     await page.goto(`${site.url}#/settings`);
-    await page.locator('#recording', { hasText: 'also plays offline' }).waitFor(); // changes by itself
     await page.waitForFunction(() => navigator.serviceWorker.controller);
+    await page.reload();
+    await page.locator('#recording', { hasText: 'also plays offline' }).waitFor(); // changes by itself
     site.down = true;
     await page.reload();
-    await page.waitForSelector('#recording');
+    await page.locator('#recording', { hasText: 'also plays offline' }).waitFor();
     await home(page);
-    await recordingSaved(page);
     await page.getByRole('button', { name: 'Play Codetta, bars 151–158' }).click();
     await heard(page, 377.3, 380);
     assert.ok((await player(page)).saved);
@@ -202,12 +226,15 @@ const tests = {
     await heard(page, 377.3, 390);
     await pick(page, clip);
     assert.ok(!(await player(page)).playing, 'would be heard in the video');
+    assert.notEqual(await phonePause(), 'function');
     await page.locator('.videos li').waitFor();
     await page.locator('#listen').getByRole('button', { name: 'Play', exact: true }).click();
     await heard(page, 377.3, 391);
+    assert.notEqual(await phonePause(), 'object', 'the buttons pause the recording again');
     await page.click('.videos button');
     await page.waitForSelector('dialog video');
     assert.ok(!(await player(page)).playing);
+    assert.notEqual(await phonePause(), 'function', 'the buttons belong to the video');
     await stop();
   },
 
@@ -460,7 +487,10 @@ const tests = {
     // A release that cannot start gets through.
     site.cut = null;
     await page.evaluate(() => navigator.serviceWorker.controller.postMessage('refresh'));
-    await page.waitForFunction((old) => caches.keys().then((names) => !names.includes(old)), first);
+    for (let i = 0; (await copies()).includes(first); i++) {
+      assert.ok(i < 80, 'the update was not saved');
+      await page.waitForTimeout(100);
+    }
     problems.expected = true;
     await relaunch();
     await page.getByText('Sonaten did not start').waitFor();

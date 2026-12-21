@@ -236,6 +236,8 @@ main > .hint, main > .notice { margin-bottom: 24px; }
 
 /* ---------- Player ---------- */
 
+html:has(.listening) { scroll-padding-bottom: calc(90px + env(safe-area-inset-bottom, 0px)); } /* keeps what has focus above it */
+
 #listen {
   position: fixed; z-index: 1; inset: auto 0 0; padding-bottom: env(safe-area-inset-bottom, 0px);
   background: var(--lacquer); color: var(--ivory); box-shadow: 0 -1px 0 #4a4543;

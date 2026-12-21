@@ -12,7 +12,7 @@ test('the size of the recording is right, or no device would save it', () => {
 test('every bar can be played, and is about as long as a bar', () => {
   for (let bar = 1; bar <= BARS; bar++) {
     const { from, to } = rangeOf(bar, bar);
-    assert.ok(to - from > 0.8 && to - from < 15, `bar ${bar}: ${from}-${to}`);
+    assert.ok(to - from > 1.4 && to - from < 15, `bar ${bar}: ${from}-${to}`);
     assert.equal(barAt(from).bar, bar);
     assert.equal(barAt((from + to) / 2).bar, bar);
     assert.ok(barAt(from).share < 0.02);

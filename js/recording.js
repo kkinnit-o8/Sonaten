@@ -5,7 +5,7 @@ import { BARS } from './model.js';
 export const PIANIST = 'Paul Pitman';
 // The copy saved on each device is found by this name, so give a new recording a new name.
 export const FILE = 'audio/presto-agitato.mp3';
-export const FILE_SIZE = 7800167;
+export const FILE_SIZE = 7799536;
 
 const run = (from, to) => Array.from({ length: to - from + 1 }, (_, i) => from + i);
 
@@ -40,7 +40,7 @@ const STARTS = [
   408.6, 410.58, 412.42, 414.33, 416.16, 417.96, 419.74, 421.47, 423.18, 424.87,
   426.81, 428.61, 430.38, 432.17, 433.96, 435.48, 437.41, 439.18, 440.82, 442.45,
   444.27, 459.1, 462.87, 465.57, 467.23, 469.08, 471.2, 472.7, 474.5, 476.27,
-  477.83, 479.69, 481.63, 482.51,
+  477.83, 479.69, 481.63, 483.47,
 ];
 const END = 487.3;
 

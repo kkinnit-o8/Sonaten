@@ -49,7 +49,8 @@ export async function saveRecording({ download = true } = {}) {
   const cache = await caches.open(CACHE);
   if (!await cache.match(siteUrl)) {
     if (!download) return;
-    const response = await fetch(siteUrl);
+    // Without no-store, Chrome lets the player wait until this download is done.
+    const response = await fetch(siteUrl, { cache: 'no-store' });
     const blob = await response.blob();
     // Wi-Fi login pages also answer with "OK".
     if (!response.ok || blob.size !== FILE_SIZE) return;
@@ -82,23 +83,34 @@ function finishJump() {
   goal = null;
   stopAtEnd();
   show();
-  const landed = audio.currentTime;
+  watch();
+}
+for (const event of ['loadedmetadata', 'durationchange', 'canplay', 'seeked', 'timeupdate']) audio.addEventListener(event, finishJump);
+
+/** Safari's engine sometimes stands still after a jump. Pausing gets it going again. */
+function watch() {
+  const start = audio.currentTime;
   clearTimeout(nudge);
   nudge = setTimeout(() => {
-    // Safari's engine sometimes stands still after a jump. Pausing gets it going again.
-    if (audio.paused || Math.abs(audio.currentTime - landed) > 0.3) return;
+    if (audio.paused || Math.abs(audio.currentTime - start) > 0.3) return;
     audio.pause();
     audio.play().catch(() => {});
   }, 1500);
 }
-for (const event of ['loadedmetadata', 'durationchange', 'canplay', 'seeked', 'timeupdate']) audio.addEventListener(event, finishJump);
 
 function play() {
+  const url = saved ? siteUrl + SAVED : siteUrl;
+  if (audio.src !== url) {
+    const at = time();
+    audio.src = url;
+    jump(at);
+  }
   // Always called straight from a tap, because phones refuse to start sound at any other time.
   audio.play().catch((error) => {
     if (error.name === 'AbortError') return; // paused or closed before it had started
     fail();
   });
+  watch();
 }
 
 function fail() {
@@ -129,16 +141,18 @@ audio.addEventListener('ended', () => { if (now) jump(now.from); });
 export function listen(piece) {
   if (now?.id === piece.id) { if (audio.paused) play(); else audio.pause(); return; }
   now = { ...piece, ...rangeOf(piece.start, piece.end) };
-  const url = saved ? siteUrl + SAVED : siteUrl;
-  if (audio.src !== url) audio.src = url;
   position.min = now.from;
   position.max = now.to;
   jump(now.from);
   play();
-  tellPhone();
+  tellPhone(true);
 }
 
-export const pauseListening = () => audio.pause();
+/** Pauses, and lets the phone's own buttons control the video that plays instead. */
+export function pauseListening() {
+  audio.pause();
+  tellPhone(false);
+}
 
 function close() {
   now = null;
@@ -148,7 +162,7 @@ function close() {
   audio.removeAttribute('src');
   audio.load();
   show();
-  tellPhone();
+  tellPhone(false);
 }
 
 /** Closes the player if the part it plays has been deleted or got other bars. */
@@ -179,7 +193,7 @@ export function show() {
   if (!now) return;
   setText($('#listen-title'), now.title);
   setText($('#listen-bar'), now.part ? `Bar ${bar}` : `Bar ${bar}, ${nameOfBar(bar)}`);
-  setText($('#listen-time'), `${formatDuration(Math.floor(time() - now.from))} / ${formatDuration(now.to - now.from)}`);
+  setText($('#listen-time'), `${formatDuration(Math.max(0, Math.floor(time() - now.from)))} / ${formatDuration(now.to - now.from)}`);
   position.value = time();
   position.style.setProperty('--done', `${((time() - now.from) / (now.to - now.from)) * 100}%`);
   position.setAttribute('aria-valuetext', `Bar ${bar}`);
@@ -190,30 +204,44 @@ const setText = (el, text) => { if (el.textContent !== text) el.textContent = te
 for (const event of ['play', 'pause']) audio.addEventListener(event, show);
 toggle.onclick = () => { if (audio.paused) play(); else audio.pause(); };
 $('#listen-close').onclick = close;
-position.oninput = () => jump(Number(position.value));
+
+// Silent while the slider is held, or it would jump back to the start under the
+// finger when it reaches the end.
+let goOn = false;
+position.onpointerdown = () => { goOn ||= !audio.paused; audio.pause(); };
+for (const event of ['pointerup', 'pointercancel']) position.addEventListener(event, () => { if (goOn) play(); goOn = false; });
+position.oninput = () => jump(Math.min(Number(position.value), now.to - 0.5));
 
 /* ---------- The lock screen and headphone buttons ---------- */
 
-function tellPhone() {
-  const { mediaSession } = navigator;
-  if (!mediaSession) return;
-  mediaSession.metadata = now && new MediaMetadata({
-    title: now.title,
-    artist: PIANIST,
-    album: 'Moonlight Sonata, 3rd movement',
-    artwork: [{ src: new URL('icons/icon-512.png', document.baseURI).href, sizes: '512x512', type: 'image/png' }],
-  });
-}
-const tellPosition = () => {
-  if (now) navigator.mediaSession?.setPositionState?.({ duration: now.to - now.from, position: Math.max(0, Math.min(now.to, time()) - now.from) });
-};
-audio.addEventListener('playing', tellPosition);
-audio.addEventListener('seeked', tellPosition);
-for (const [action, handler] of Object.entries({
+const buttons = {
   play,
   pause: () => audio.pause(),
   stop: close,
   seekto: ({ seekTime }) => { if (now) jump(now.from + seekTime); },
-})) {
-  try { navigator.mediaSession?.setActionHandler(action, handler); } catch { /* not known to this browser */ }
+};
+let onPhone = false; // whether those buttons control the recording, and not a video
+
+function tellPhone(on) {
+  const { mediaSession } = navigator;
+  if (!mediaSession) return;
+  onPhone = on;
+  for (const [action, handler] of Object.entries(buttons)) {
+    try { mediaSession.setActionHandler(action, on ? handler : null); } catch { /* not known to this browser */ }
+  }
+  mediaSession.metadata = on ? new MediaMetadata({
+    title: now.title,
+    artist: PIANIST,
+    album: 'Moonlight Sonata, 3rd movement',
+    artwork: [{ src: new URL('icons/icon-512.png', document.baseURI).href, sizes: '512x512', type: 'image/png' }],
+  }) : null;
+  if (!on) mediaSession.setPositionState?.();
+}
+audio.addEventListener('play', () => { if (now && !onPhone) tellPhone(true); });
+for (const event of ['playing', 'pause', 'seeked']) {
+  audio.addEventListener(event, () => {
+    if (!onPhone) return;
+    const at = Math.max(0, Math.min(now.to, time()) - now.from);
+    navigator.mediaSession.setPositionState?.({ duration: now.to - now.from, position: at });
+  });
 }

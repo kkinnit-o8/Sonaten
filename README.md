@@ -80,10 +80,13 @@ BROWSER=webkit npm run test:e2e   # the same in Safari's engine
 
 ### Using another recording
 
-Give the file in `audio/` a new name, because devices keep the old one by name.
-Then change `FILE`, `FILE_SIZE`, `STARTS` and `END` in `js/recording.js`. `STARTS`
-has the start of every bar in the order they are played, so bars 2–64 are there
-twice. If the pianist leaves out the repeat, change `PLAYED` as well.
+It has to be an MP3 file with a constant bit rate and without tags, because
+browsers jump to the wrong place in other files. Give it a new name, because
+devices keep the old one by name. Then change `PIANIST`, `FILE`, `FILE_SIZE`,
+`STARTS` and `END` in `js/recording.js`. `STARTS` has the start of every bar in the
+order they are played, so bars 2–64 are there twice. If the pianist leaves out the
+repeat, change `PLAYED` as well. Settings and the credits below say where the
+recording comes from.
 
 ## Credits
 

@@ -741,7 +741,9 @@ addEventListener('hashchange', navigate);
 
 setUpListening({
   onProblem: (message) => toast(message),
-  nameOfBar: (bar) => (state.parts.find((p) => p.start <= bar && p.end >= bar) ?? SECTIONS.find((s) => s.end >= bar)).name,
+  // Parts may overlap. The shortest one says most about where the music is.
+  nameOfBar: (bar) => (state.parts.filter((p) => p.start <= bar && p.end >= bar).sort((a, b) => (a.end - a.start) - (b.end - b.start))[0]
+    ?? SECTIONS.find((s) => s.end >= bar)).name,
 });
 
 // Pick up changes made in another window, and the new day after midnight.
@@ -789,10 +791,17 @@ async function keepUpToDate() {
 /** Gets the recording ready, and saves it the first time once the app has had time to start. */
 async function keepRecording() {
   await saveRecording({ download: false });
+  describeRecording();
   if (isRecordingSaved() || navigator.connection?.saveData) return;
-  const save = () => saveRecording().then(describeRecording, () => {}); // offline: tried again when back online
+  let running = null;
+  const save = () => {
+    if (document.hidden) return;
+    running ??= saveRecording().then(describeRecording, () => {}).finally(() => { running = null; });
+  };
   setTimeout(save, 3000);
+  // If that fails, for example because the connection is lost, it is tried again.
   addEventListener('online', save);
+  document.addEventListener('visibilitychange', save);
 }
 
 window.sonatenStarted = true;
