@@ -21,6 +21,7 @@ const toggle = $('#listen-toggle');
 
 let now = null; // what is chosen: { id, title, start, end, from, to }
 let goal = null; // a jump that the browser has not finished yet
+let goOn = false; // whether to play on when the slider is let go
 let nudge; // a timer that checks that the sound goes on after a jump
 let onProblem = () => {};
 let nameOfBar = () => '';
@@ -157,6 +158,7 @@ export function pauseListening() {
 function close() {
   now = null;
   goal = null;
+  goOn = false;
   clearTimeout(timer);
   audio.pause();
   audio.removeAttribute('src');
@@ -207,7 +209,6 @@ $('#listen-close').onclick = close;
 
 // Silent while the slider is held, or it would jump back to the start under the
 // finger when it reaches the end.
-let goOn = false;
 position.onpointerdown = () => { goOn ||= !audio.paused; audio.pause(); };
 for (const event of ['pointerup', 'pointercancel']) position.addEventListener(event, () => { if (goOn) play(); goOn = false; });
 position.oninput = () => jump(Math.min(Number(position.value), now.to - 0.5));

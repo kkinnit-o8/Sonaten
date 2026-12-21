@@ -256,6 +256,27 @@ const tests = {
     await stop();
   },
 
+  async 'a full device does not download the recording again and again'() {
+    const { page, stop } = await start();
+    await page.waitForFunction(() => navigator.serviceWorker.controller);
+    await page.addInitScript(() => {
+      window.downloads = 0;
+      const { fetch } = window;
+      window.fetch = (url, ...rest) => { if (String(url).endsWith('.mp3')) window.downloads++; return fetch(url, ...rest); };
+      Cache.prototype.put = async () => { throw new DOMException('Full', 'QuotaExceededError'); };
+    });
+    await page.reload();
+    await page.waitForFunction(() => window.downloads === 1);
+    await page.waitForTimeout(1000);
+    await comeBack(page);
+    await comeBack(page);
+    await page.waitForTimeout(500);
+    assert.equal(await page.evaluate(() => window.downloads), 1);
+    await page.getByRole('button', { name: 'Play Codetta, bars 57–64' }).click();
+    await heard(page, 211.5, 215);
+    await stop();
+  },
+
   async 'tempos are logged, undone, deleted and kept after a reload'() {
     const { page, stop } = await start();
     assert.equal(await total(page), 0);

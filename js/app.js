@@ -794,12 +794,17 @@ async function keepRecording() {
   describeRecording();
   if (isRecordingSaved() || navigator.connection?.saveData) return;
   let running = null;
+  let finished = false;
   const save = () => {
-    if (document.hidden) return;
-    running ??= saveRecording().then(describeRecording, () => {}).finally(() => { running = null; });
+    if (document.hidden || finished) return;
+    running ??= saveRecording().then(
+      () => { finished = true; describeRecording(); },
+      // Without space, trying again would only download it all once more.
+      (error) => { finished = error.name === 'QuotaExceededError'; },
+    ).finally(() => { running = null; });
   };
   setTimeout(save, 3000);
-  // If that fails, for example because the connection is lost, it is tried again.
+  // If the connection is lost, it is tried again.
   addEventListener('online', save);
   document.addEventListener('visibilitychange', save);
 }
