@@ -28,6 +28,7 @@ export const icons = {
   close: line('M6 6l12 12M18 6L6 18'),
   plus: line('M12 5v14M5 12h14'),
   play: icon('<path d="M8 5.5v13l11-6.5z" fill="currentColor"/>'),
+  pause: icon('<path d="M7 5.5h3.6v13H7zM13.4 5.5H17v13h-3.6z" fill="currentColor"/>'),
   film: line('M4 6h11v12H4zM15 10.5l5-3v9l-5-3'),
   note: html`<svg class="note" viewBox="0 0 10 20" role="img" aria-label="quarter note"><ellipse cx="4" cy="16.4" rx="3.7" ry="2.7" transform="rotate(-20 4 16.4)" fill="currentColor"/><path d="M7.2 15.6V1" stroke="currentColor" stroke-width="1.3"/></svg>`,
 };

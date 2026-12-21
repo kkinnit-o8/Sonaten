@@ -10,7 +10,8 @@ const SPAN = TOP - Math.min(...LOW);
 /**
  * Draws bars `from`-`to` as a skyline: each bar spans its lowest to its highest
  * note. The lit share of each part equals how close that part is to tempo.
- * A single part is drawn large enough to show each bar on its own.
+ * A single part is drawn large enough to show each bar on its own. While the
+ * recording plays, js/listen.js moves the playhead over it.
  */
 export function contour(bars, from = 1, to = bars.length) {
   const cells = fillRuns(bars.slice(from - 1, to));
@@ -28,8 +29,8 @@ export function contour(bars, from = 1, to = bars.length) {
     if (fill > 0) lit += rect(left, width * fill);
     if (fill < 1) unlit += rect(left + width * fill, width * (1 - fill));
   });
-  return html`<svg class="contour" viewBox="0 0 ${cells.length} 100" preserveAspectRatio="none" aria-hidden="true">
-    <path class="unlit" d="${unlit}"/><path class="lit" d="${lit}"/></svg>`;
+  return html`<div class="music"><svg class="contour" viewBox="0 0 ${cells.length} 100" preserveAspectRatio="none" aria-hidden="true">
+    <path class="unlit" d="${unlit}"/><path class="lit" d="${lit}"/></svg><i class="playhead" data-from="${from}" data-to="${to}" hidden></i></div>`;
 }
 
 /** Tempo per day as a line, with the target as a fixed reference. */

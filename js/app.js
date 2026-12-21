@@ -7,7 +7,9 @@ import {
   formatDuration, gaps, isDay, newestFirst, overall, parseDay, partProblem, percent, progress, targetOf,
   tempoOn, validBpm, videoFileName,
 } from './model.js';
+import { checkListening, isRecordingSaved, listen, pauseListening, saveRecording, setUpListening, show as showListening } from './listen.js';
 import { closeDialog, confirmDialog, openDialog, toast, whenDialogIsFree } from './overlay.js';
+import { FILE_SIZE, PIANIST, rangeOf, tempoOf } from './recording.js';
 import { SECTIONS, sectionOf, tipFor } from './score.js';
 import { inspectVideo } from './video.js';
 
@@ -33,7 +35,12 @@ const isBusy = () => saving.size > 0 || job !== null;
 const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 const barsText = ({ start, end }) => (start === end ? `Bar ${start}` : `Bars ${start}–${end}`);
 const target = () => state.settings.target;
+const lengthOf = (start, end) => { const { from, to } = rangeOf(start, end); return formatDuration(to - from); };
 const wholePiece = (upTo) => overall(state.parts, bestTempos(state.logs, upTo), target());
+
+/** Holds both of its faces, so it keeps its size when js/listen.js switches between them. */
+const listenButton = (look, id, [play, pause]) => html`<button class="${look} listen-button" type="button" data-do="listen" data-id="${id}">
+  <span>${icons.play}${play}</span><span>${icons.pause}${pause}</span></button>`;
 
 /* ---------- Home ---------- */
 
@@ -58,6 +65,10 @@ function homeView() {
         </div>
         <div class="sections" aria-hidden="true">
           ${SECTIONS.map((s) => html`<span style="flex:${s.end - s.start + 1}"><em>${s.name}</em><em>${s.short}</em></span>`)}
+        </div>
+        <div class="listen-row">
+          ${listenButton('button', 'whole', ['Play all', 'Pause'])}
+          <span>${lengthOf(1, BARS)}, played by ${PIANIST}</span>
         </div>
       </div>
     </header>
@@ -93,7 +104,8 @@ function partRow(part, bpm) {
   const videos = state.videos.filter((v) => v.partId === part.id).length;
   const last = state.logs.filter((l) => l.partId === part.id).sort(newestFirst)[0];
   const done = progress(bpm, targetOf(part, target()));
-  return html`<li><a href="#/part/${encodeURIComponent(part.id)}">
+  const title = `${part.name}, ${barsText(part).toLowerCase()}`;
+  return html`<li>${listenButton('icon-button', part.id, [`Play ${title}`, `Pause ${title}`].map((text) => html`<span class="visually-hidden">${text}</span>`))}<a href="#/part/${encodeURIComponent(part.id)}">
     <span class="name">${part.name}</span>
     <span class="meta">${[barsText(part), last && formatAgo(last.date), videos > 0 && plural(videos, 'video'), done >= 1 && 'At tempo'].filter(Boolean).join(' · ')}</span>
     ${bpm ? html`<span class="tempo">${bpm}<small> bpm</small></span>` : html`<span class="tempo none">No tempo yet</span>`}
@@ -138,6 +150,10 @@ function partView(part) {
         <p class="goal">${bpm
           ? html`Best tempo <b>${bpm}</b> bpm, ${percent(progress(bpm, goal))}% of ${goal}`
           : html`No tempo yet. The target is ${goal} bpm.`}</p>
+        <div class="listen-row">
+          ${listenButton('button', part.id, ['Play part', 'Pause'])}
+          <span>${lengthOf(part.start, part.end)}, at about ${tempoOf(part.start, part.end)} bpm</span>
+        </div>
       </div>
     </header>
     <main class="wrap columns">
@@ -326,6 +342,7 @@ async function playVideo(id) {
     $('#delete-video').onclick = () => askToDeleteVideo(id);
     return;
   }
+  pauseListening();
   const url = URL.createObjectURL(blob);
   openDialog(html`<div class="player">
     <video src="${url}" controls playsinline autoplay></video>
@@ -487,13 +504,29 @@ function settingsView() {
         <button class="button" type="button" id="choose-backup" data-do="pick" data-input="restore">Choose a backup</button>
       </section>
       <section>
+        <h2>Recording</h2>
+        <p>${PIANIST} plays most of the movement at about ${tempoOf(1, BARS)} bpm. The recording was made for Musopen and is in the public domain.
+          <span id="recording"></span></p>
+      </section>
+      <section>
         <h2>Storage</h2>
         <p>${plural(state.videos.length, 'video')}, ${formatBytes(size)}. <span id="storage"></span></p>
       </section>
     </main>`;
 }
 
+function describeRecording() {
+  const box = $('#recording');
+  if (!box) return; // another page is open
+  box.textContent = isRecordingSaved()
+    ? 'It is saved on this device, so it also plays offline.'
+    : navigator.connection?.saveData
+      ? 'It only plays online, because this device is set to save data.'
+      : `It is not saved on this device yet, so it only plays online. The app saves it by itself (${formatBytes(FILE_SIZE)}).`;
+}
+
 async function describeStorage() {
+  describeRecording();
   const box = $('#storage');
   const kept = await navigator.storage?.persisted?.().catch(() => false);
   box.textContent = kept
@@ -612,6 +645,8 @@ function draw() {
   if (part) drawChart();
   if (settings) describeStorage();
   showSaving(settings ? job : part && saving.has(part.id) ? 'Saving video…' : null);
+  checkListening(state.parts);
+  showListening();
 }
 
 function drawChart() {
@@ -649,7 +684,13 @@ const actions = {
     draw();
     $(controlKey(next)).focus({ preventScroll: true });
   },
+  listen: ({ dataset: { id } }) => {
+    if (id === 'whole') return listen({ id, title: 'Moonlight Sonata', start: 1, end: BARS });
+    const { name, start, end } = state.parts.find((p) => p.id === id);
+    return listen({ id, title: name, start, end, part: true });
+  },
   pick: (button) => {
+    pauseListening(); // or it would be heard in the video
     const input = document.getElementById(button.dataset.input);
     input.dataset.part = currentPart()?.id ?? '';
     input.click();
@@ -698,6 +739,11 @@ $('#restore').onchange = ({ target: input }) => {
 
 addEventListener('hashchange', navigate);
 
+setUpListening({
+  onProblem: (message) => toast(message),
+  nameOfBar: (bar) => (state.parts.find((p) => p.start <= bar && p.end >= bar) ?? SECTIONS.find((s) => s.end >= bar)).name,
+});
+
 // Pick up changes made in another window, and the new day after midnight.
 document.addEventListener('visibilitychange', () => { if (!document.hidden && state) attempt(refresh); });
 
@@ -740,6 +786,15 @@ async function keepUpToDate() {
   document.addEventListener('visibilitychange', check);
 }
 
+/** Gets the recording ready, and saves it the first time once the app has had time to start. */
+async function keepRecording() {
+  await saveRecording({ download: false });
+  if (isRecordingSaved() || navigator.connection?.saveData) return;
+  const save = () => saveRecording().then(describeRecording, () => {}); // offline: tried again when back online
+  setTimeout(save, 3000);
+  addEventListener('online', save);
+}
+
 window.sonatenStarted = true;
 try {
   // iOS sometimes leaves a database request hanging. Say so instead of showing a blank page.
@@ -748,6 +803,7 @@ try {
   navigate();
   if (state.logs.length || state.videos.length) navigator.storage?.persist?.().catch(() => {});
   db.removeLeftovers().catch(console.error);
+  keepRecording().catch(console.error);
 } catch (error) {
   console.error(error);
   app.innerHTML = html`<main class="fatal"><h1>Sonaten can’t open its storage</h1>

@@ -8,6 +8,9 @@ offline.
   add new ones and delete them.
 - For each part you log the tempo you can play it at and see how it develops.
 - For each part you can record or add videos.
+- You can listen to every part, also the ones you add, and to the whole movement.
+  The recording is saved on your device (8 MB) soon after the first start, and
+  then plays offline too.
 - The progress bar shows the whole piece: how close every bar is to your target
   tempo, 160 quarter notes per minute unless you change it in Settings. A part
   can also have a target of its own.
@@ -69,11 +72,25 @@ BROWSER=webkit npm run test:e2e   # the same in Safari's engine
 | `js/score.js` | Sections, starting parts and default target |
 | `js/db.js` | Storage in IndexedDB |
 | `js/backup.js`, `js/zip.js` | Backup and restore |
+| `js/listen.js` | The player at the bottom, and saving the recording |
+| `js/recording.js` | When each bar starts in the recording |
 | `js/charts.js` | The outline of the music and the tempo chart |
 | `js/video.js` | Length and preview picture of a video |
 | `sw.js` | Offline use and updates. New files must be added to its list. |
 
+### Using another recording
+
+Give the file in `audio/` a new name, because devices keep the old one by name.
+Then change `FILE`, `FILE_SIZE`, `STARTS` and `END` in `js/recording.js`. `STARTS`
+has the start of every bar in the order they are played, so bars 2–64 are there
+twice. If the pianist leaves out the repeat, change `PLAYED` as well.
+
 ## Credits
+
+The recording is by Paul Pitman, made for [Musopen](https://musopen.org) and in
+the public domain. It comes from
+[Wikimedia Commons](https://commons.wikimedia.org/wiki/File:Moonlight_Sonata_Presto.ogg)
+and was trimmed and made a little louder for the app.
 
 The outline of the music shows the lowest and highest note of every bar, read
 from the [Mutopia Project](https://www.mutopiaproject.org/cgibin/piece-info.cgi?id=276)

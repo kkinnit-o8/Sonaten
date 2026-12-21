@@ -3,7 +3,7 @@
 import { createRequire } from 'node:module';
 import { createServer } from 'node:http';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,7 +17,7 @@ const clip = join(temp, 'practice.webm');
 execFileSync('ffmpeg', ['-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=360x640:rate=15:duration=3',
   '-f', 'lavfi', '-i', 'sine=440:duration=3', '-c:v', 'libvpx', '-c:a', 'libopus', clip]);
 
-const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.webmanifest': 'application/manifest+json', '.woff2': 'font/woff2' };
+const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.webmanifest': 'application/manifest+json', '.woff2': 'font/woff2', '.mp3': 'audio/mpeg' };
 
 /** A server that can be taken offline and can serve a changed version of a file. */
 async function serve() {
@@ -30,7 +30,14 @@ async function serve() {
     try {
       const body = site.changed[file] ?? readFileSync(join(root, file));
       if (site.cut === file) { res.writeHead(200, { 'content-length': body.length + 9 }).write(body.slice(0, 50)); return setTimeout(() => req.socket.destroy(), 50); }
-      res.writeHead(200, { 'content-type': TYPES[extname(file)] ?? 'application/octet-stream', 'cache-control': 'max-age=600', etag: `"${body.length}-${file in site.changed}"` }).end(body);
+      const headers = { 'content-type': TYPES[extname(file)] ?? 'application/octet-stream', 'accept-ranges': 'bytes', 'cache-control': 'max-age=600', etag: `"${body.length}-${file in site.changed}"` };
+      // Like GitHub Pages, answers requests for a piece of a file. Without that, no browser can jump in the recording.
+      const [, from, to] = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range) ?? [];
+      if (from) {
+        const end = Math.min(body.length - 1, to ? Number(to) : Infinity);
+        return res.writeHead(206, { ...headers, 'content-range': `bytes ${from}-${end}/${body.length}`, 'content-length': end - from + 1 }).end(body.subarray(Number(from), end + 1));
+      }
+      res.writeHead(200, headers).end(body);
     } catch { res.writeHead(404).end(); }
     return undefined;
   });
@@ -69,6 +76,29 @@ async function pick(page, files, button = '#add-video') {
   const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.click(button)]);
   await chooser.setFiles(files);
 }
+/** What the player is doing: `at` is the position in the whole recording. */
+const player = (page) => page.evaluate(() => {
+  const audio = document.querySelector('audio');
+  return { at: audio.currentTime, playing: !audio.paused, saved: audio.src.endsWith('?saved'), open: !document.querySelector('#listen').hidden, text: document.querySelector('#listen p').innerText.replace(/\s+/g, ' ') };
+});
+/** Waits until the recording is really moving on between two times. */
+const heard = (page, from, to) => page.evaluate(async ([from, to]) => {
+  const audio = document.querySelector('audio');
+  let since = null;
+  for (const start = Date.now(); Date.now() - start < 8000; await new Promise((done) => { setTimeout(done, 50); })) {
+    const { currentTime: at, paused, seeking } = audio;
+    if (paused || seeking || at < from || at > to) since = null;
+    else if (at > (since ??= at) + 0.2) return;
+  }
+  throw new Error(`Not playing at ${from}-${to}: ${JSON.stringify({ at: audio.currentTime, paused: audio.paused, seeking: audio.seeking, src: audio.src })}`);
+}, [from, to]);
+const recordingSaved = (page) => page.evaluate(async () => {
+  const { isRecordingSaved } = await import('./js/listen.js');
+  for (let i = 0; !isRecordingSaved(); i++) {
+    if (i > 80) throw new Error('The recording was not saved.');
+    await new Promise((done) => { setTimeout(done, 100); });
+  }
+});
 /** Dispatches what the browser does when the user comes back from another app. */
 const comeBack = (page) => page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
 /** Makes saving slow enough to do something else in the meantime. */
@@ -86,6 +116,118 @@ async function log(page, bpm) {
 }
 
 const tests = {
+  async 'the movement and each part can be played, and the player stays while moving around'() {
+    const { page, stop } = await start();
+    const all = page.locator('[data-id=whole]');
+    const width = (await all.boundingBox()).width;
+    await all.click();
+    await heard(page, 0.6, 5);
+    assert.match((await player(page)).text, /^Moonlight Sonata Bar 1, First theme$/);
+    assert.equal(await all.innerText(), 'Pause');
+    assert.equal((await all.boundingBox()).width, width, 'the button keeps its size');
+    assert.ok(await page.locator('.playhead').isVisible());
+    await openPart(page, 'Second theme');
+    await heard(page, 0.6, 20);
+    assert.ok(await page.locator('.playhead').isHidden(), 'the first theme is not on this page');
+    await page.getByRole('button', { name: 'Play part' }).click();
+    await heard(page, 148.05, 152);
+    assert.match((await player(page)).text, /^Second theme Bar 2[12]$/);
+    assert.ok(await page.locator('.playhead').isVisible());
+
+    await page.locator('#listen').getByRole('button', { name: 'Pause' }).click();
+    const paused = await player(page);
+    assert.ok(!paused.playing && paused.open);
+    await home(page);
+    await page.getByRole('button', { name: 'Play Second theme, bars 21–32' }).click();
+    await heard(page, paused.at, paused.at + 4);
+    await page.getByRole('button', { name: 'Play First theme, bars 102–115' }).click();
+    await heard(page, 291.7, 295);
+    await page.locator('#listen-position').fill('310.08');
+    await heard(page, 309.9, 313);
+    assert.match((await player(page)).text, /Bar 11[34]$/);
+    await page.click('#listen-close');
+    assert.ok(!(await player(page)).open);
+    await stop();
+  },
+
+  async 'a part stops after its last bar, and closes when its bars change'() {
+    const { page, stop } = await start();
+    await page.click('text=Add a part');
+    await page.fill('#part-name', 'Last run');
+    await page.fill('#part-start', '198');
+    await page.fill('#part-end', '198');
+    await page.click('dialog [type=submit]');
+    await toast(page, 'Last run added.');
+    await openPart(page, 'Last run');
+    await page.evaluate(() => { window.latest = 0; document.querySelector('audio').addEventListener('pause', (e) => { window.latest = e.target.currentTime; }); });
+    await page.getByRole('button', { name: 'Play part' }).click();
+    await heard(page, 479.5, 481.7);
+    await page.waitForFunction(() => document.querySelector('audio').paused && window.latest);
+    const ended = await page.evaluate(() => window.latest);
+    assert.ok(ended < 481.72 || Math.abs(ended - 479.65) < 0.1, `stopped at ${ended}, when bar 199 had begun`);
+    assert.ok((await player(page)).open);
+    await page.locator('#listen').getByRole('button', { name: 'Play', exact: true }).click();
+    await heard(page, 479.5, 481.7);
+    await page.click('text=Edit part');
+    await page.fill('#part-start', '190');
+    await page.click('dialog [type=submit]');
+    await toast(page, 'Part saved.');
+    assert.ok(!(await player(page)).open);
+    await stop();
+  },
+
+  async 'the recording is saved once, plays offline, and makes way for videos'() {
+    const { site, page, stop } = await start();
+    await page.goto(`${site.url}#/settings`);
+    await page.locator('#recording', { hasText: 'also plays offline' }).waitFor(); // changes by itself
+    await page.waitForFunction(() => navigator.serviceWorker.controller);
+    site.down = true;
+    await page.reload();
+    await page.waitForSelector('#recording');
+    await home(page);
+    await recordingSaved(page);
+    await page.getByRole('button', { name: 'Play Codetta, bars 151–158' }).click();
+    await heard(page, 377.3, 380);
+    assert.ok((await player(page)).saved);
+    // Safari needs exactly the piece it asks for.
+    const ask = (range) => page.evaluate(async (range) => {
+      const answer = await fetch(document.querySelector('audio').src, { headers: { range } });
+      return [answer.status, answer.headers.get('content-range'), (await answer.arrayBuffer()).byteLength];
+    }, range);
+    const { size } = statSync(`${root}/audio/presto-agitato.mp3`);
+    assert.deepEqual(await ask('bytes=0-1'), [206, `bytes 0-1/${size}`, 2]);
+    assert.deepEqual(await ask('bytes=7000000-'), [206, `bytes 7000000-${size - 1}/${size}`, size - 7000000]);
+    assert.deepEqual(await ask(`bytes=${size}-`), [416, `bytes */${size}`, 0]);
+    await openPart(page, 'Codetta', 1);
+    await heard(page, 377.3, 390);
+    await pick(page, clip);
+    assert.ok(!(await player(page)).playing, 'would be heard in the video');
+    await page.locator('.videos li').waitFor();
+    await page.locator('#listen').getByRole('button', { name: 'Play', exact: true }).click();
+    await heard(page, 377.3, 391);
+    await page.click('.videos button');
+    await page.waitForSelector('dialog video');
+    assert.ok(!(await player(page)).playing);
+    await stop();
+  },
+
+  async 'without the recording and without internet, the app says so'() {
+    const { site, page, stop } = await start();
+    await page.evaluate(() => navigator.serviceWorker.ready);
+    site.down = true;
+    await page.context().setOffline(true);
+    await page.getByRole('button', { name: 'Play Codetta, bars 57–64' }).click();
+    await toast(page, 'The recording isn’t saved on this device yet. Connect to the internet and try again.');
+    assert.ok(!(await player(page)).open);
+    await page.context().setOffline(false);
+    site.down = false;
+    await page.evaluate(() => dispatchEvent(new Event('online')));
+    await recordingSaved(page);
+    await page.getByRole('button', { name: 'Play Codetta, bars 57–64' }).click();
+    await heard(page, 211.5, 215);
+    await stop();
+  },
+
   async 'tempos are logged, undone, deleted and kept after a reload'() {
     const { page, stop } = await start();
     assert.equal(await total(page), 0);
@@ -306,7 +448,7 @@ const tests = {
       page = await context.newPage();
       await page.goto(site.url);
     };
-    const copies = () => page.evaluate(() => caches.keys());
+    const copies = () => page.evaluate(async () => (await caches.keys()).filter((name) => name.startsWith('sonaten-app-')));
     const [first] = await copies();
     // The connection drops halfway through an update.
     site.changed['js/score.js'] = readFileSync(join(root, 'js/score.js'), 'utf8').replace('DEFAULT_PARTS', 'RENAMED');
@@ -470,10 +612,14 @@ const tests = {
 };
 
 const only = process.argv[2];
-const results = await Promise.all(Object.entries(tests).filter(([name]) => !only || name.includes(only)).map(async ([name, run]) => {
-  try { await run(); return `ok      ${name}`; } catch (error) { process.exitCode = 1; return `FAILED  ${name}\n${error.stack}`; }
+const queue = Object.entries(tests).filter(([name]) => !only || name.includes(only));
+// A few at a time: more would make each other miss their time limits.
+await Promise.all([1, 2, 3, 4].map(async () => {
+  while (queue.length) {
+    const [name, run] = queue.shift();
+    try { await run(); console.log(`ok      ${name}`); } catch (error) { process.exitCode = 1; console.log(`FAILED  ${name}\n${error.stack}`); }
+  }
 }));
-console.log(results.join('\n'));
 if (problems.length) { process.exitCode = 1; console.log(`Page errors:\n${problems.join('\n')}`); }
 await browser.close();
 process.exit();

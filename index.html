@@ -23,6 +23,8 @@
 <input class="visually-hidden" id="record" type="file" accept="video/*" capture="environment" tabindex="-1" aria-hidden="true">
 <input class="visually-hidden" id="choose" type="file" accept="video/*" multiple tabindex="-1" aria-hidden="true">
 <input class="visually-hidden" id="restore" type="file" accept=".zip,application/zip" multiple tabindex="-1" aria-hidden="true">
+<!-- The player lives outside #app too, so that moving around the app does not stop it. -->
+<section id="listen" aria-label="Player" hidden></section>
 <dialog id="dialog" aria-labelledby="dialog-title"></dialog>
 <div id="toast" role="status" hidden></div>
 <script>

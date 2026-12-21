@@ -3,7 +3,8 @@
 // worker compares the copy with the site. If anything changed, it saves a new
 // complete copy next to the old one, and the page is told that it is ready.
 //
-// When you add a file to the app, add it to this list.
+// When you add a file to the app, add it to this list. The recording is not on
+// it, because it is large and never changes: js/listen.js saves it once.
 const FILES = [
   './',
   'manifest.webmanifest',
@@ -21,8 +22,10 @@ const FILES = [
   'js/contour-data.js',
   'js/db.js',
   'js/dom.js',
+  'js/listen.js',
   'js/model.js',
   'js/overlay.js',
+  'js/recording.js',
   'js/score.js',
   'js/video.js',
   'js/zip.js',
@@ -103,8 +106,33 @@ self.addEventListener('message', (event) => {
   if (event.data === 'refresh') event.waitUntil(refreshOnce());
 });
 
+/**
+ * The recording as js/listen.js has saved it. Players ask for a file in pieces,
+ * and Safari only accepts an answer with exactly the piece it asked for.
+ */
+async function savedRecording(request) {
+  const cache = await caches.open('sonaten-recording');
+  const saved = await cache.match(request.url.split('?')[0]);
+  if (!saved) return fetch(request);
+  const file = await saved.blob();
+  const headers = { 'content-type': 'audio/mpeg', 'accept-ranges': 'bytes' };
+  const [, first, last] = /^bytes=(\d+)-(\d*)$/.exec(request.headers.get('range')) ?? [];
+  if (!first) return new Response(file, { headers });
+  const from = Number(first);
+  const to = Math.min(last ? Number(last) : Infinity, file.size - 1);
+  if (from > to) return new Response(null, { status: 416, headers: { 'content-range': `bytes */${file.size}` } });
+  return new Response(file.slice(from, to + 1), {
+    status: 206,
+    headers: { ...headers, 'content-range': `bytes ${from}-${to}/${file.size}`, 'content-length': to - from + 1 },
+  });
+}
+
 self.addEventListener('fetch', (event) => {
   const { request } = event;
+  if (request.method === 'GET' && request.url.endsWith('.mp3?saved')) {
+    event.respondWith(savedRecording(request));
+    return;
+  }
   const url = request.url.split(/[?#]/)[0].replace(/index\.html$/, '');
   if (request.method !== 'GET' || !urls.includes(url)) return;
   event.respondWith(newestCopy().then((copy) => copy?.match(url)).then((saved) => saved ?? fetch(request)));
