@@ -29,6 +29,7 @@ async function serve() {
     const file = normalize(path.slice(9)) === '.' ? 'index.html' : normalize(path.slice(9));
     try {
       const body = site.changed[file] ?? readFileSync(join(root, file));
+      if (site.hang === file) { site.hanging = res; return undefined; }
       if (site.cut === file) { res.writeHead(200, { 'content-length': body.length + 9 }).write(body.slice(0, 50)); return setTimeout(() => req.socket.destroy(), 50); }
       const headers = { 'content-type': TYPES[extname(file)] ?? 'application/octet-stream', 'accept-ranges': 'bytes', 'cache-control': 'max-age=600', etag: `"${body.length}-${file in site.changed}"` };
       // Like GitHub Pages, answers requests for a piece of a file. Without that, no browser can jump in the recording.
@@ -227,7 +228,7 @@ const tests = {
     await pick(page, clip);
     assert.ok(!(await player(page)).playing, 'would be heard in the video');
     assert.notEqual(await phonePause(), 'function');
-    await page.locator('.videos li').waitFor();
+    await page.locator('.videos li').waitFor({ timeout: 20000 }); // the app waits up to 18 s for a preview
     await page.locator('#listen').getByRole('button', { name: 'Play', exact: true }).click();
     await heard(page, 377.3, 391);
     assert.notEqual(await phonePause(), 'object', 'the buttons pause the recording again');
@@ -461,6 +462,20 @@ const tests = {
     await page.getByRole('heading', { name: 'Kode' }).waitFor();
     await openPart(page, 'Final bars');
     assert.equal(await page.locator('.history li').count(), 1, 'data survives an update');
+    // The app is opened again while the last check is still busy, and that one fails.
+    site.changed['js/score.js'] = readFileSync(join(root, 'js/score.js'), 'utf8').replace("name: 'Coda'", "name: 'Hale'");
+    site.hang = 'js/zip.js';
+    await page.goto(site.url);
+    for (let i = 0; !site.hanging; i++) {
+      assert.ok(i < 100, 'no check for updates');
+      await page.waitForTimeout(100);
+    }
+    await page.goto('about:blank');
+    await page.goto(site.url);
+    await page.waitForSelector('.parts');
+    site.hang = null;
+    site.hanging.writeHead(503).end();
+    await toast(page, 'A new version is ready.');
     await stop();
   },
 
@@ -549,7 +564,7 @@ const tests = {
     await toast(page, 'Wait until the videos are saved.');
     await page.click('[data-close]');
     await page.evaluate(() => window.finishSaving());
-    await page.locator('.videos li').waitFor();
+    await page.locator('.videos li').waitFor({ timeout: 20000 }); // the app waits up to 18 s for a preview
     assert.equal(await page.inputValue('#bpm'), '105', 'the tempo being entered is kept');
     assert.equal(await page.inputValue('#log-date'), '2026-02-03');
     await comeBack(page);

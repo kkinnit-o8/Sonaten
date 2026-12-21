@@ -81,6 +81,7 @@ async function pagesLoaded() {
 
 async function refresh() {
   await pagesLoaded();
+  again = false;
   const files = await download();
   const copy = await newestCopy();
   const changed = [];
@@ -97,8 +98,13 @@ async function refresh() {
 }
 
 let running = null;
+let again = false; // whether the app was opened during the check that is running
 const refreshOnce = () => {
-  running ??= refresh().catch(() => {}).finally(() => { running = null; }); // offline: keep the saved copy
+  again = true;
+  running ??= (async () => {
+    while (again) await refresh().catch(() => {}); // offline: keep the saved copy
+    running = null;
+  })();
   return running;
 };
 
